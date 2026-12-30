@@ -1,0 +1,1427 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wasm_fuel
+
+/// Configuration controlling pure-Blood `.wasm` binary optimization passes.
+@derive(Copy, Eq)
+pub struct OptConfig {
+    pub strip_custom: bool,
+    pub strip_names: bool,
+    pub strip_producers: bool,
+    pub remove_nops: bool,
+    pub eliminate_dead_code: bool,
+    pub fold_constants: bool,
+    pub dedup_types: bool,
+    pub compact_locals: bool,
+    pub max_passes: u32,
+    pub max_pages: u32,
+    pub revalidate: bool,
+}
+
+/// Returns balanced default optimization settings (preserves non-debug custom sections).
+pub fn OptConfig.default_config() -> OptConfig {
+    OptConfig {
+        strip_custom: false,
+        strip_names: true,
+        strip_producers: true,
+        remove_nops: true,
+        eliminate_dead_code: true,
+        fold_constants: true,
+        dedup_types: true,
+        compact_locals: true,
+        max_passes: 4u32,
+        max_pages: DEFAULT_MAX_PAGES,
+        revalidate: true,
+    }
+}
+
+/// Returns aggressive size-minimization settings (strips all custom sections and converges).
+pub fn OptConfig.size_config() -> OptConfig {
+    OptConfig {
+        strip_custom: true,
+        strip_names: true,
+        strip_producers: true,
+        remove_nops: true,
+        eliminate_dead_code: true,
+        fold_constants: true,
+        dedup_types: true,
+        compact_locals: true,
+        max_passes: 8u32,
+        max_pages: DEFAULT_MAX_PAGES,
+        revalidate: true,
+    }
+}
+
+/// Deterministic telemetry counters emitted by `optimize_wasm`.
+@derive(Eq)
+pub struct OptStats {
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub bytes_saved: i64,
+    pub custom_sections_stripped: u64,
+    pub types_deduped: u64,
+    pub nops_removed: u64,
+    pub dead_ops_removed: u64,
+    pub constants_folded: u64,
+    pub locals_removed: u64,
+    pub passes_run: u32,
+    pub revalidated: bool,
+}
+
+/// Optimized `.wasm` binary output paired with pass telemetry.
+pub struct OptReport {
+    pub bytes: std.bytes.Bytes,
+    pub stats: OptStats,
+}
+
+priv struct WoptCustomSec {
+    name: str,
+    raw_payload: std.bytes.Bytes,
+}
+
+/// Builds a canonical WebAssembly custom section (`id=0`) with the given UTF-8 name and payload.
+pub fn build_custom_section(name: str, payload: std.bytes.Bytes) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(name.len() + payload.len() + 8u64)
+    wopt_encode_varuint32(mut body, name.len().to_u32())
+    body.push_str(name)
+    for i in 0u64..payload.len() {
+        body.push_byte(payload.byte(i))
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_byte(SEC_CUSTOM)
+    wopt_encode_varuint32(mut out, body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body.byte(i))
+    }
+    move out
+}
+
+priv fn wopt_str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wopt_str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wopt_bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn wopt_should_strip_custom(name: str, cfg: OptConfig) -> bool {
+    if cfg.strip_custom {
+        return true
+    }
+    if cfg.strip_names {
+        if wopt_str_eq(name, "name") || wopt_str_starts_with(name, ".debug_") || wopt_str_eq(name, "sourceMappingURL") {
+            return true
+        }
+    }
+    if cfg.strip_producers {
+        if wopt_str_eq(name, "producers") || wopt_str_eq(name, "target_features") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wopt_scan_custom_sections(
+    wire: std.bytes.Bytes,
+    cfg: OptConfig,
+) -> (Vec<WoptCustomSec>, u64) {
+    let kept: Vec<WoptCustomSec> = []
+    let stripped = 0u64
+    let n = wire.len()
+    if n < 8u64 {
+        return (move kept, stripped)
+    }
+    let pos = 8u64
+    while pos < n {
+        let sec_id = wire.byte(pos)
+        pos += 1u64
+        let size = 0u64
+        let shift = 0u64
+        let ok = false
+        while pos < n && shift < 35u64 {
+            let b = wire.byte(pos)
+            pos += 1u64
+            size = size | ((b & 0x7fu8).to_u64() << shift)
+            if (b & 0x80u8) == 0u8 {
+                ok = true
+                break
+            }
+            shift += 7u64
+        }
+        if !ok || size > n - pos {
+            break
+        }
+        let sec_start = pos
+        let sec_end = pos + size
+        if sec_id == SEC_CUSTOM {
+            let p = sec_start
+            let name_len = 0u64
+            let nshift = 0u64
+            let nok = false
+            while p < sec_end && nshift < 35u64 {
+                let b = wire.byte(p)
+                p += 1u64
+                name_len = name_len | ((b & 0x7fu8).to_u64() << nshift)
+                if (b & 0x80u8) == 0u8 {
+                    nok = true
+                    break
+                }
+                nshift += 7u64
+            }
+            let cname = ""
+            if nok && name_len <= sec_end - p {
+                let nb = std.bytes.Bytes.with_capacity(name_len)
+                for k in 0u64..name_len {
+                    nb.push_byte(wire.byte(p + k))
+                }
+                cname = wopt_bytes_to_str_lossy(nb)
+            }
+            if wopt_should_strip_custom(cname, cfg) {
+                stripped += 1u64
+            } else {
+                let raw = std.bytes.Bytes.with_capacity(size)
+                for k in 0u64..size {
+                    raw.push_byte(wire.byte(sec_start + k))
+                }
+                kept.push(WoptCustomSec { name: cname, raw_payload: move raw })
+            }
+        }
+        pos = sec_end
+    }
+    (move kept, stripped)
+}
+
+priv fn wopt_func_types_eq(a: FuncType, b: FuncType) -> bool {
+    if a.params.len() != b.params.len() || a.results.len() != b.results.len() {
+        return false
+    }
+    for i in 0u64..a.params.len() {
+        if a.params[i] != b.params[i] {
+            return false
+        }
+    }
+    for i in 0u64..a.results.len() {
+        if a.results[i] != b.results[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wopt_clone_func_type(ft: FuncType) -> FuncType {
+    let ps: Vec<ValType> = Vec.with_capacity(ft.params.len())
+    for i in 0u64..ft.params.len() {
+        ps.push(ft.params[i])
+    }
+    let rs: Vec<ValType> = Vec.with_capacity(ft.results.len())
+    for i in 0u64..ft.results.len() {
+        rs.push(ft.results[i])
+    }
+    FuncType { params: move ps, results: move rs }
+}
+
+priv fn wopt_dedup_types(mut m: ParsedModule) -> u64 {
+    let old_n = m.types.len()
+    if old_n <= 1u64 {
+        return 0u64
+    }
+    let new_types: Vec<FuncType> = []
+    let remap: Vec<u32> = Vec.with_capacity(old_n)
+    let removed = 0u64
+    for i in 0u64..old_n {
+        let found = false
+        let mapped = 0u32
+        for j in 0u64..new_types.len() {
+            if wopt_func_types_eq(m.types[i], new_types[j]) {
+                found = true
+                mapped = j.to_u32()
+                break
+            }
+        }
+        if found {
+            remap.push(mapped)
+            removed += 1u64
+        } else {
+            let idx = new_types.len().to_u32()
+            new_types.push(wopt_clone_func_type(m.types[i]))
+            remap.push(idx)
+        }
+    }
+    if removed == 0u64 {
+        return 0u64
+    }
+    m.types = move new_types
+    for i in 0u64..m.imports.len() {
+        let old_idx = m.imports[i].type_idx.to_u64()
+        if old_idx < remap.len() {
+            m.imports[i].type_idx = remap[old_idx]
+        }
+    }
+    for i in 0u64..m.funcs.len() {
+        let old_idx = m.funcs[i].type_idx.to_u64()
+        if old_idx < remap.len() {
+            m.funcs[i].type_idx = remap[old_idx]
+        }
+    }
+    removed
+}
+
+priv fn wopt_remove_nops(ops: Vec<Op>) -> (Vec<Op>, u64) {
+    let out: Vec<Op> = Vec.with_capacity(ops.len())
+    let removed = 0u64
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Nop => {
+                removed += 1u64
+            },
+            op => {
+                out.push(op)
+            },
+        }
+    }
+    (move out, removed)
+}
+
+priv fn wopt_eliminate_dead_tail(ops: Vec<Op>) -> (Vec<Op>, u64) {
+    let out: Vec<Op> = Vec.with_capacity(ops.len())
+    let removed = 0u64
+    let dead = false
+    let dead_nest = 0u64
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        if !dead {
+            out.push(op)
+            match op {
+                .Unreachable => { dead = true; dead_nest = 0u64 },
+                .Br(_) => { dead = true; dead_nest = 0u64 },
+                .Return => { dead = true; dead_nest = 0u64 },
+                _ => {},
+            }
+        } else {
+            match op {
+                .Block(_) => {
+                    dead_nest += 1u64
+                    removed += 1u64
+                },
+                .Loop(_) => {
+                    dead_nest += 1u64
+                    removed += 1u64
+                },
+                .If(_) => {
+                    dead_nest += 1u64
+                    removed += 1u64
+                },
+                .Else => {
+                    if dead_nest == 0u64 {
+                        dead = false
+                        out.push(.Else)
+                    } else {
+                        removed += 1u64
+                    }
+                },
+                .End => {
+                    if dead_nest == 0u64 {
+                        dead = false
+                        out.push(.End)
+                    } else {
+                        dead_nest -= 1u64
+                        removed += 1u64
+                    }
+                },
+                _ => {
+                    removed += 1u64
+                },
+            }
+        }
+    }
+    (move out, removed)
+}
+
+priv const WOPT_I32_MIN: i32 = -2147483647i32 - 1i32
+priv const WOPT_I64_MIN: i64 = -9223372036854775807i64 - 1i64
+
+priv fn wopt_i32_to_u32_bits(v: i32) -> u64 {
+    if v >= 0i32 {
+        v.to_u64()
+    } else {
+        (0x100000000u64 - (-(v.to_i64())).to_u64()) & 0xffffffffu64
+    }
+}
+
+priv fn wopt_u32_bits_to_i32(bits_in: u64) -> i32 {
+    let bits = bits_in & 0xffffffffu64
+    if bits <= 0x7fffffffu64 {
+        bits.to_i32()
+    } else if bits == 0x80000000u64 {
+        WOPT_I32_MIN
+    } else {
+        -((0x100000000u64 - bits).to_i32())
+    }
+}
+
+priv fn wopt_i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else if v == WOPT_I64_MIN {
+        0x8000000000000000u64
+    } else {
+        0xffffffffffffffffu64 - (-(v) - 1i64).to_u64()
+    }
+}
+
+priv fn wopt_u64_bits_to_i64(bits: u64) -> i64 {
+    if bits <= 0x7fffffffffffffffu64 {
+        bits.to_i64()
+    } else if bits == 0x8000000000000000u64 {
+        WOPT_I64_MIN
+    } else {
+        -((0xffffffffffffffffu64 - bits).to_i64()) - 1i64
+    }
+}
+
+priv fn wopt_arith_shr_i32(v: i32, sh: u64) -> i32 {
+    if sh == 0u64 { return v }
+    if sh >= 32u64 { return if v < 0i32 { -1i32 } else { 0i32 } }
+    let bits = wopt_i32_to_u32_bits(v)
+    let shifted = if (bits & 0x80000000u64) != 0u64 {
+        ((bits >> sh) | (0xffffffffu64 << (32u64 - sh))) & 0xffffffffu64
+    } else {
+        bits >> sh
+    }
+    wopt_u32_bits_to_i32(shifted)
+}
+
+priv fn wopt_arith_shr_i64(v: i64, sh: u64) -> i64 {
+    if sh == 0u64 { return v }
+    if sh >= 64u64 { return if v < 0i64 { -1i64 } else { 0i64 } }
+    let bits = wopt_i64_to_u64_bits(v)
+    let shifted = if (bits & 0x8000000000000000u64) != 0u64 {
+        (bits >> sh) | (0xffffffffffffffffu64 << (64u64 - sh))
+    } else {
+        bits >> sh
+    }
+    wopt_u64_bits_to_i64(shifted)
+}
+
+priv fn wopt_i64_wrap_add(a: i64, b: i64) -> i64 {
+    let ua = wopt_i64_to_u64_bits(a)
+    let ub = wopt_i64_to_u64_bits(b)
+    let sum = if ua > 0xffffffffffffffffu64 - ub {
+        ub - (0xffffffffffffffffu64 - ua) - 1u64
+    } else {
+        ua + ub
+    }
+    wopt_u64_bits_to_i64(sum)
+}
+
+priv fn wopt_i64_wrap_sub(a: i64, b: i64) -> i64 {
+    let ua = wopt_i64_to_u64_bits(a)
+    let ub = wopt_i64_to_u64_bits(b)
+    let diff = if ua >= ub {
+        ua - ub
+    } else {
+        0xffffffffffffffffu64 - (ub - ua) + 1u64
+    }
+    wopt_u64_bits_to_i64(diff)
+}
+
+priv fn wopt_i64_wrap_mul(a: i64, b: i64) -> i64 {
+    let ua = wopt_i64_to_u64_bits(a)
+    let ub = wopt_i64_to_u64_bits(b)
+    let acc = 0u64
+    let cur = ua
+    let mul = ub
+    while mul != 0u64 {
+        if (mul & 1u64) != 0u64 {
+            acc = if acc > 0xffffffffffffffffu64 - cur {
+                cur - (0xffffffffffffffffu64 - acc) - 1u64
+            } else {
+                acc + cur
+            }
+        }
+        cur = cur << 1u64
+        mul = mul >> 1u64
+    }
+    wopt_u64_bits_to_i64(acc)
+}
+
+priv fn wopt_clz32(bits: u64) -> i32 {
+    let x = bits & 0xffffffffu64
+    if x == 0u64 { return 32i32 }
+    let c = 0i32
+    let mask = 0x80000000u64
+    while mask != 0u64 && (x & mask) == 0u64 {
+        c += 1i32
+        mask = mask >> 1u64
+    }
+    c
+}
+
+priv fn wopt_ctz32(bits: u64) -> i32 {
+    let x = bits & 0xffffffffu64
+    if x == 0u64 { return 32i32 }
+    let c = 0i32
+    while (x & 1u64) == 0u64 {
+        c += 1i32
+        x = x >> 1u64
+    }
+    c
+}
+
+priv fn wopt_popcnt32(bits: u64) -> i32 {
+    let x = bits & 0xffffffffu64
+    let c = 0i32
+    while x != 0u64 {
+        if (x & 1u64) != 0u64 { c += 1i32 }
+        x = x >> 1u64
+    }
+    c
+}
+
+priv fn wopt_clz64(bits: u64) -> i64 {
+    if bits == 0u64 { return 64i64 }
+    let c = 0i64
+    let mask = 0x8000000000000000u64
+    while mask != 0u64 && (bits & mask) == 0u64 {
+        c += 1i64
+        mask = mask >> 1u64
+    }
+    c
+}
+
+priv fn wopt_ctz64(bits: u64) -> i64 {
+    if bits == 0u64 { return 64i64 }
+    let c = 0i64
+    let x = bits
+    while (x & 1u64) == 0u64 {
+        c += 1i64
+        x = x >> 1u64
+    }
+    c
+}
+
+priv fn wopt_popcnt64(bits: u64) -> i64 {
+    let c = 0i64
+    let x = bits
+    while x != 0u64 {
+        if (x & 1u64) != 0u64 { c += 1i64 }
+        x = x >> 1u64
+    }
+    c
+}
+
+priv fn wopt_fold_unary(prev: Op, op: Op) -> Option<Op> {
+    match prev {
+        .I32Const(a) => {
+            let ua = wopt_i32_to_u32_bits(a)
+            match op {
+                .I32Eqz => .Some(.I32Const(if a == 0i32 { 1i32 } else { 0i32 })),
+                .I32Clz => .Some(.I32Const(wopt_clz32(ua))),
+                .I32Ctz => .Some(.I32Const(wopt_ctz32(ua))),
+                .I32Popcnt => .Some(.I32Const(wopt_popcnt32(ua))),
+                .I64ExtendI32S => .Some(.I64Const(a.to_i64())),
+                .I64ExtendI32U => .Some(.I64Const(wopt_u64_bits_to_i64(ua))),
+                _ => .None,
+            }
+        },
+        .I64Const(a) => {
+            let ua = wopt_i64_to_u64_bits(a)
+            match op {
+                .I64Eqz => .Some(.I32Const(if a == 0i64 { 1i32 } else { 0i32 })),
+                .I64Clz => .Some(.I64Const(wopt_clz64(ua))),
+                .I64Ctz => .Some(.I64Const(wopt_ctz64(ua))),
+                .I64Popcnt => .Some(.I64Const(wopt_popcnt64(ua))),
+                .I32WrapI64 => .Some(.I32Const(wopt_u32_bits_to_i32(ua & 0xffffffffu64))),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn wopt_fold_binary_i32(a: i32, b: i32, op: Op) -> Option<Op> {
+    let ua = wopt_i32_to_u32_bits(a)
+    let ub = wopt_i32_to_u32_bits(b)
+    let sh = ub & 31u64
+    match op {
+        .I32Add => .Some(.I32Const(wopt_u32_bits_to_i32((ua + ub) & 0xffffffffu64))),
+        .I32Sub => .Some(.I32Const(wopt_u32_bits_to_i32((ua + 0x100000000u64 - ub) & 0xffffffffu64))),
+        .I32Mul => .Some(.I32Const(wopt_u32_bits_to_i32((ua * ub) & 0xffffffffu64))),
+        .I32DivS => {
+            if b == 0i32 || (a == WOPT_I32_MIN && b == -1i32) { .None }
+            else { .Some(.I32Const(a / b)) }
+        },
+        .I32DivU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I32Const(wopt_u32_bits_to_i32(ua / ub))) }
+        },
+        .I32RemS => {
+            if b == 0i32 { .None }
+            else if a == WOPT_I32_MIN && b == -1i32 { .Some(.I32Const(0i32)) }
+            else { .Some(.I32Const(a % b)) }
+        },
+        .I32RemU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I32Const(wopt_u32_bits_to_i32(ua % ub))) }
+        },
+        .I32And => .Some(.I32Const(wopt_u32_bits_to_i32(ua & ub))),
+        .I32Or => .Some(.I32Const(wopt_u32_bits_to_i32(ua | ub))),
+        .I32Xor => .Some(.I32Const(wopt_u32_bits_to_i32(ua ^ ub))),
+        .I32Shl => .Some(.I32Const(wopt_u32_bits_to_i32((ua << sh) & 0xffffffffu64))),
+        .I32ShrS => .Some(.I32Const(wopt_arith_shr_i32(a, sh))),
+        .I32ShrU => .Some(.I32Const(wopt_u32_bits_to_i32(ua >> sh))),
+        .I32Rotl => {
+            let r = if sh == 0u64 { ua } else { ((ua << sh) | (ua >> (32u64 - sh))) & 0xffffffffu64 }
+            .Some(.I32Const(wopt_u32_bits_to_i32(r)))
+        },
+        .I32Rotr => {
+            let r = if sh == 0u64 { ua } else { ((ua >> sh) | (ua << (32u64 - sh))) & 0xffffffffu64 }
+            .Some(.I32Const(wopt_u32_bits_to_i32(r)))
+        },
+        .I32Eq => .Some(.I32Const(if a == b { 1i32 } else { 0i32 })),
+        .I32Ne => .Some(.I32Const(if a != b { 1i32 } else { 0i32 })),
+        .I32LtS => .Some(.I32Const(if a < b { 1i32 } else { 0i32 })),
+        .I32LtU => .Some(.I32Const(if ua < ub { 1i32 } else { 0i32 })),
+        .I32GtS => .Some(.I32Const(if a > b { 1i32 } else { 0i32 })),
+        .I32GtU => .Some(.I32Const(if ua > ub { 1i32 } else { 0i32 })),
+        .I32LeS => .Some(.I32Const(if a <= b { 1i32 } else { 0i32 })),
+        .I32LeU => .Some(.I32Const(if ua <= ub { 1i32 } else { 0i32 })),
+        .I32GeS => .Some(.I32Const(if a >= b { 1i32 } else { 0i32 })),
+        .I32GeU => .Some(.I32Const(if ua >= ub { 1i32 } else { 0i32 })),
+        _ => .None,
+    }
+}
+
+priv fn wopt_fold_binary_i64(a: i64, b: i64, op: Op) -> Option<Op> {
+    let ua = wopt_i64_to_u64_bits(a)
+    let ub = wopt_i64_to_u64_bits(b)
+    let sh = ub & 63u64
+    match op {
+        .I64Add => .Some(.I64Const(wopt_i64_wrap_add(a, b))),
+        .I64Sub => .Some(.I64Const(wopt_i64_wrap_sub(a, b))),
+        .I64Mul => .Some(.I64Const(wopt_i64_wrap_mul(a, b))),
+        .I64DivS => {
+            if b == 0i64 || (a == WOPT_I64_MIN && b == -1i64) { .None }
+            else { .Some(.I64Const(a / b)) }
+        },
+        .I64DivU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I64Const(wopt_u64_bits_to_i64(ua / ub))) }
+        },
+        .I64RemS => {
+            if b == 0i64 { .None }
+            else if a == WOPT_I64_MIN && b == -1i64 { .Some(.I64Const(0i64)) }
+            else { .Some(.I64Const(a % b)) }
+        },
+        .I64RemU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I64Const(wopt_u64_bits_to_i64(ua % ub))) }
+        },
+        .I64And => .Some(.I64Const(wopt_u64_bits_to_i64(ua & ub))),
+        .I64Or => .Some(.I64Const(wopt_u64_bits_to_i64(ua | ub))),
+        .I64Xor => .Some(.I64Const(wopt_u64_bits_to_i64(ua ^ ub))),
+        .I64Shl => .Some(.I64Const(wopt_u64_bits_to_i64(ua << sh))),
+        .I64ShrS => .Some(.I64Const(wopt_arith_shr_i64(a, sh))),
+        .I64ShrU => .Some(.I64Const(wopt_u64_bits_to_i64(ua >> sh))),
+        .I64Rotl => {
+            let r = if sh == 0u64 { ua } else { (ua << sh) | (ua >> (64u64 - sh)) }
+            .Some(.I64Const(wopt_u64_bits_to_i64(r)))
+        },
+        .I64Rotr => {
+            let r = if sh == 0u64 { ua } else { (ua >> sh) | (ua << (64u64 - sh)) }
+            .Some(.I64Const(wopt_u64_bits_to_i64(r)))
+        },
+        .I64Eq => .Some(.I32Const(if a == b { 1i32 } else { 0i32 })),
+        .I64Ne => .Some(.I32Const(if a != b { 1i32 } else { 0i32 })),
+        .I64LtS => .Some(.I32Const(if a < b { 1i32 } else { 0i32 })),
+        .I64LtU => .Some(.I32Const(if ua < ub { 1i32 } else { 0i32 })),
+        .I64GtS => .Some(.I32Const(if a > b { 1i32 } else { 0i32 })),
+        .I64GtU => .Some(.I32Const(if ua > ub { 1i32 } else { 0i32 })),
+        .I64LeS => .Some(.I32Const(if a <= b { 1i32 } else { 0i32 })),
+        .I64LeU => .Some(.I32Const(if ua <= ub { 1i32 } else { 0i32 })),
+        .I64GeS => .Some(.I32Const(if a >= b { 1i32 } else { 0i32 })),
+        .I64GeU => .Some(.I32Const(if ua >= ub { 1i32 } else { 0i32 })),
+        _ => .None,
+    }
+}
+
+priv fn wopt_is_pure_producer(op: Op) -> bool {
+    match op {
+        .I32Const(_) => true,
+        .I64Const(_) => true,
+        .F32Const(_) => true,
+        .F64Const(_) => true,
+        .LocalGet(_) => true,
+        .GlobalGet(_) => true,
+        _ => false,
+    }
+}
+
+priv fn wopt_is_i32_identity_zero(op: Op) -> bool {
+    match op {
+        .I32Add => true,
+        .I32Sub => true,
+        .I32Or => true,
+        .I32Xor => true,
+        .I32Shl => true,
+        .I32ShrS => true,
+        .I32ShrU => true,
+        .I32Rotl => true,
+        .I32Rotr => true,
+        _ => false,
+    }
+}
+
+priv fn wopt_is_i32_identity_one(op: Op) -> bool {
+    match op {
+        .I32Mul => true,
+        .I32DivS => true,
+        .I32DivU => true,
+        _ => false,
+    }
+}
+
+priv fn wopt_is_i64_identity_zero(op: Op) -> bool {
+    match op {
+        .I64Add => true,
+        .I64Sub => true,
+        .I64Or => true,
+        .I64Xor => true,
+        .I64Shl => true,
+        .I64ShrS => true,
+        .I64ShrU => true,
+        .I64Rotl => true,
+        .I64Rotr => true,
+        _ => false,
+    }
+}
+
+priv fn wopt_is_i64_identity_one(op: Op) -> bool {
+    match op {
+        .I64Mul => true,
+        .I64DivS => true,
+        .I64DivU => true,
+        _ => false,
+    }
+}
+
+priv fn wopt_pop_op(mut out: Vec<Op>) {
+    let _ = out.pop() catch { NotFound { .. } => Op.Nop }
+}
+
+priv fn wopt_peephole_fold(ops: Vec<Op>) -> (Vec<Op>, u64) {
+    let out: Vec<Op> = Vec.with_capacity(ops.len())
+    let folds = 0u64
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        let handled = false
+        let n = out.len()
+
+        // Binary constant folding: [..., Const(a), Const(b)] + binop -> [..., Const(res)]
+        if n >= 2u64 {
+            let p1 = out[n - 2u64]
+            let p2 = out[n - 1u64]
+            match p1 {
+                .I32Const(a) => {
+                    match p2 {
+                        .I32Const(b) => {
+                            match wopt_fold_binary_i32(a, b, op) {
+                                .Some(res) => {
+                                    wopt_pop_op(mut out)
+                                    wopt_pop_op(mut out)
+                                    out.push(res)
+                                    folds += 1u64
+                                    handled = true
+                                },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .I64Const(a) => {
+                    match p2 {
+                        .I64Const(b) => {
+                            match wopt_fold_binary_i64(a, b, op) {
+                                .Some(res) => {
+                                    wopt_pop_op(mut out)
+                                    wopt_pop_op(mut out)
+                                    out.push(res)
+                                    folds += 1u64
+                                    handled = true
+                                },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        // Unary constant folding & single-predecessor peepholes
+        if !handled && n >= 1u64 {
+            let prev = out[n - 1u64]
+            match wopt_fold_unary(prev, op) {
+                .Some(res) => {
+                    wopt_pop_op(mut out)
+                    out.push(res)
+                    folds += 1u64
+                    handled = true
+                },
+                .None => {},
+            }
+            if !handled {
+                match op {
+                    .Drop => {
+                        if wopt_is_pure_producer(prev) {
+                            wopt_pop_op(mut out)
+                            folds += 1u64
+                            handled = true
+                        }
+                    },
+                    .LocalGet(idx) => {
+                        match prev {
+                            .LocalSet(sidx) => {
+                                if sidx == idx {
+                                    wopt_pop_op(mut out)
+                                    out.push(.LocalTee(idx))
+                                    folds += 1u64
+                                    handled = true
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    .BrIf(depth) => {
+                        match prev {
+                            .I32Const(cond) => {
+                                wopt_pop_op(mut out)
+                                if cond != 0i32 {
+                                    out.push(.Br(depth))
+                                }
+                                folds += 1u64
+                                handled = true
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {
+                        match prev {
+                            .I32Const(c) => {
+                                if (c == 0i32 && wopt_is_i32_identity_zero(op))
+                                    || (c == 1i32 && wopt_is_i32_identity_one(op))
+                                {
+                                    wopt_pop_op(mut out)
+                                    folds += 1u64
+                                    handled = true
+                                }
+                            },
+                            .I64Const(c) => {
+                                if (c == 0i64 && wopt_is_i64_identity_zero(op))
+                                    || (c == 1i64 && wopt_is_i64_identity_one(op))
+                                {
+                                    wopt_pop_op(mut out)
+                                    folds += 1u64
+                                    handled = true
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                }
+            }
+        }
+
+        if !handled {
+            out.push(op)
+        }
+    }
+    (move out, folds)
+}
+
+priv fn wopt_compact_func_locals(mut func: FuncCode, param_count: u64) -> u64 {
+    let total = func.local_types.len()
+    if total <= param_count {
+        return 0u64
+    }
+    let used: Vec<bool> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        used.push(i < param_count)
+    }
+    for i in 0u64..func.ops.len() {
+        match func.ops[i] {
+            .LocalGet(idx) => {
+                if idx.to_u64() < total { used[idx.to_u64()] = true }
+            },
+            .LocalSet(idx) => {
+                if idx.to_u64() < total { used[idx.to_u64()] = true }
+            },
+            .LocalTee(idx) => {
+                if idx.to_u64() < total { used[idx.to_u64()] = true }
+            },
+            _ => {},
+        }
+    }
+    let remap: Vec<u32> = Vec.with_capacity(total)
+    let new_locals: Vec<ValType> = Vec.with_capacity(total)
+    let removed = 0u64
+    for i in 0u64..total {
+        if used[i] {
+            let new_idx = new_locals.len().to_u32()
+            new_locals.push(func.local_types[i])
+            remap.push(new_idx)
+        } else {
+            remap.push(0u32)
+            removed += 1u64
+        }
+    }
+    if removed == 0u64 {
+        return 0u64
+    }
+    func.local_types = move new_locals
+    for i in 0u64..func.ops.len() {
+        match func.ops[i] {
+            .LocalGet(idx) => { func.ops[i] = .LocalGet(remap[idx.to_u64()]) },
+            .LocalSet(idx) => { func.ops[i] = .LocalSet(remap[idx.to_u64()]) },
+            .LocalTee(idx) => { func.ops[i] = .LocalTee(remap[idx.to_u64()]) },
+            _ => {},
+        }
+    }
+    removed
+}
+
+priv fn wopt_encode_varuint32(mut out: std.bytes.Bytes, v_in: u32) {
+    let v = v_in
+    while true {
+        let b = (v & 0x7fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+            return
+        }
+    }
+}
+
+priv fn wopt_encode_varsint32(mut out: std.bytes.Bytes, v_in: i32) {
+    let v = v_in
+    while true {
+        let bits = wopt_i32_to_u32_bits(v)
+        let b = (bits & 0x7fu64).to_u8()
+        v = wopt_arith_shr_i32(v, 7u64)
+        let sign_bit = (b & 0x40u8) != 0u8
+        if (v == 0i32 && !sign_bit) || (v == -1i32 && sign_bit) {
+            out.push_byte(b)
+            return
+        }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+priv fn wopt_encode_varsint64(mut out: std.bytes.Bytes, v_in: i64) {
+    let v = v_in
+    while true {
+        let bits = wopt_i64_to_u64_bits(v)
+        let b = (bits & 0x7fu64).to_u8()
+        v = wopt_arith_shr_i64(v, 7u64)
+        let sign_bit = (b & 0x40u8) != 0u8
+        if (v == 0i64 && !sign_bit) || (v == -1i64 && sign_bit) {
+            out.push_byte(b)
+            return
+        }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+priv fn wopt_push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn wopt_push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    wopt_push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    wopt_push_u32_le(mut out, ((v >> 32u64) & 0xffffffffu64).to_u32())
+}
+
+priv fn wopt_push_block_type(mut out: std.bytes.Bytes, bt: BlockType) {
+    match bt {
+        .Empty => out.push_byte(0x40u8),
+        .Value(vt) => out.push_byte(ValType.wire_byte(vt)),
+    }
+}
+
+priv fn wopt_push_memarg(mut out: std.bytes.Bytes, ma: MemArg) {
+    wopt_encode_varuint32(mut out, ma.align)
+    wopt_encode_varuint32(mut out, ma.offset)
+}
+
+priv fn wopt_encode_op(mut out: std.bytes.Bytes, op: Op) {
+    match op {
+        .Unreachable => out.push_byte(OP_UNREACHABLE),
+        .Nop => out.push_byte(OP_NOP),
+        .Block(bt) => { out.push_byte(OP_BLOCK); wopt_push_block_type(mut out, bt) },
+        .Loop(bt) => { out.push_byte(OP_LOOP); wopt_push_block_type(mut out, bt) },
+        .If(bt) => { out.push_byte(OP_IF); wopt_push_block_type(mut out, bt) },
+        .Else => out.push_byte(OP_ELSE),
+        .End => out.push_byte(OP_END),
+        .Br(d) => { out.push_byte(OP_BR); wopt_encode_varuint32(mut out, d) },
+        .BrIf(d) => { out.push_byte(OP_BR_IF); wopt_encode_varuint32(mut out, d) },
+        .Return => out.push_byte(OP_RETURN),
+        .Call(idx) => { out.push_byte(OP_CALL); wopt_encode_varuint32(mut out, idx) },
+        .Drop => out.push_byte(OP_DROP),
+        .Select => out.push_byte(OP_SELECT),
+        .LocalGet(idx) => { out.push_byte(OP_LOCAL_GET); wopt_encode_varuint32(mut out, idx) },
+        .LocalSet(idx) => { out.push_byte(OP_LOCAL_SET); wopt_encode_varuint32(mut out, idx) },
+        .LocalTee(idx) => { out.push_byte(OP_LOCAL_TEE); wopt_encode_varuint32(mut out, idx) },
+        .GlobalGet(idx) => { out.push_byte(OP_GLOBAL_GET); wopt_encode_varuint32(mut out, idx) },
+        .GlobalSet(idx) => { out.push_byte(OP_GLOBAL_SET); wopt_encode_varuint32(mut out, idx) },
+        .I32Load(ma) => { out.push_byte(OP_I32_LOAD); wopt_push_memarg(mut out, ma) },
+        .I64Load(ma) => { out.push_byte(OP_I64_LOAD); wopt_push_memarg(mut out, ma) },
+        .F32Load(ma) => { out.push_byte(OP_F32_LOAD); wopt_push_memarg(mut out, ma) },
+        .F64Load(ma) => { out.push_byte(OP_F64_LOAD); wopt_push_memarg(mut out, ma) },
+        .I32Load8S(ma) => { out.push_byte(OP_I32_LOAD8_S); wopt_push_memarg(mut out, ma) },
+        .I32Load8U(ma) => { out.push_byte(OP_I32_LOAD8_U); wopt_push_memarg(mut out, ma) },
+        .I32Load16S(ma) => { out.push_byte(OP_I32_LOAD16_S); wopt_push_memarg(mut out, ma) },
+        .I32Load16U(ma) => { out.push_byte(OP_I32_LOAD16_U); wopt_push_memarg(mut out, ma) },
+        .I32Store(ma) => { out.push_byte(OP_I32_STORE); wopt_push_memarg(mut out, ma) },
+        .I64Store(ma) => { out.push_byte(OP_I64_STORE); wopt_push_memarg(mut out, ma) },
+        .F32Store(ma) => { out.push_byte(OP_F32_STORE); wopt_push_memarg(mut out, ma) },
+        .F64Store(ma) => { out.push_byte(OP_F64_STORE); wopt_push_memarg(mut out, ma) },
+        .I32Store8(ma) => { out.push_byte(OP_I32_STORE8); wopt_push_memarg(mut out, ma) },
+        .I32Store16(ma) => { out.push_byte(OP_I32_STORE16); wopt_push_memarg(mut out, ma) },
+        .MemorySize => { out.push_byte(OP_MEMORY_SIZE); out.push_byte(0u8) },
+        .MemoryGrow => { out.push_byte(OP_MEMORY_GROW); out.push_byte(0u8) },
+        .I32Const(v) => { out.push_byte(OP_I32_CONST); wopt_encode_varsint32(mut out, v) },
+        .I64Const(v) => { out.push_byte(OP_I64_CONST); wopt_encode_varsint64(mut out, v) },
+        .F32Const(v) => { out.push_byte(OP_F32_CONST); wopt_push_u32_le(mut out, v.to_bits()) },
+        .F64Const(v) => { out.push_byte(OP_F64_CONST); wopt_push_u64_le(mut out, v.to_bits()) },
+        .I32Eqz => out.push_byte(OP_I32_EQZ),
+        .I32Eq => out.push_byte(OP_I32_EQ),
+        .I32Ne => out.push_byte(OP_I32_NE),
+        .I32LtS => out.push_byte(OP_I32_LT_S),
+        .I32LtU => out.push_byte(OP_I32_LT_U),
+        .I32GtS => out.push_byte(OP_I32_GT_S),
+        .I32GtU => out.push_byte(OP_I32_GT_U),
+        .I32LeS => out.push_byte(OP_I32_LE_S),
+        .I32LeU => out.push_byte(OP_I32_LE_U),
+        .I32GeS => out.push_byte(OP_I32_GE_S),
+        .I32GeU => out.push_byte(OP_I32_GE_U),
+        .I64Eqz => out.push_byte(OP_I64_EQZ),
+        .I64Eq => out.push_byte(OP_I64_EQ),
+        .I64Ne => out.push_byte(OP_I64_NE),
+        .I64LtS => out.push_byte(OP_I64_LT_S),
+        .I64LtU => out.push_byte(OP_I64_LT_U),
+        .I64GtS => out.push_byte(OP_I64_GT_S),
+        .I64GtU => out.push_byte(OP_I64_GT_U),
+        .I64LeS => out.push_byte(OP_I64_LE_S),
+        .I64LeU => out.push_byte(OP_I64_LE_U),
+        .I64GeS => out.push_byte(OP_I64_GE_S),
+        .I64GeU => out.push_byte(OP_I64_GE_U),
+        .F32Eq => out.push_byte(OP_F32_EQ),
+        .F32Ne => out.push_byte(OP_F32_NE),
+        .F32Lt => out.push_byte(OP_F32_LT),
+        .F32Gt => out.push_byte(OP_F32_GT),
+        .F32Le => out.push_byte(OP_F32_LE),
+        .F32Ge => out.push_byte(OP_F32_GE),
+        .F64Eq => out.push_byte(OP_F64_EQ),
+        .F64Ne => out.push_byte(OP_F64_NE),
+        .F64Lt => out.push_byte(OP_F64_LT),
+        .F64Gt => out.push_byte(OP_F64_GT),
+        .F64Le => out.push_byte(OP_F64_LE),
+        .F64Ge => out.push_byte(OP_F64_GE),
+        .I32Clz => out.push_byte(OP_I32_CLZ),
+        .I32Ctz => out.push_byte(OP_I32_CTZ),
+        .I32Popcnt => out.push_byte(OP_I32_POPCNT),
+        .I32Add => out.push_byte(OP_I32_ADD),
+        .I32Sub => out.push_byte(OP_I32_SUB),
+        .I32Mul => out.push_byte(OP_I32_MUL),
+        .I32DivS => out.push_byte(OP_I32_DIV_S),
+        .I32DivU => out.push_byte(OP_I32_DIV_U),
+        .I32RemS => out.push_byte(OP_I32_REM_S),
+        .I32RemU => out.push_byte(OP_I32_REM_U),
+        .I32And => out.push_byte(OP_I32_AND),
+        .I32Or => out.push_byte(OP_I32_OR),
+        .I32Xor => out.push_byte(OP_I32_XOR),
+        .I32Shl => out.push_byte(OP_I32_SHL),
+        .I32ShrS => out.push_byte(OP_I32_SHR_S),
+        .I32ShrU => out.push_byte(OP_I32_SHR_U),
+        .I32Rotl => out.push_byte(OP_I32_ROTL),
+        .I32Rotr => out.push_byte(OP_I32_ROTR),
+        .I64Clz => out.push_byte(OP_I64_CLZ),
+        .I64Ctz => out.push_byte(OP_I64_CTZ),
+        .I64Popcnt => out.push_byte(OP_I64_POPCNT),
+        .I64Add => out.push_byte(OP_I64_ADD),
+        .I64Sub => out.push_byte(OP_I64_SUB),
+        .I64Mul => out.push_byte(OP_I64_MUL),
+        .I64DivS => out.push_byte(OP_I64_DIV_S),
+        .I64DivU => out.push_byte(OP_I64_DIV_U),
+        .I64RemS => out.push_byte(OP_I64_REM_S),
+        .I64RemU => out.push_byte(OP_I64_REM_U),
+        .I64And => out.push_byte(OP_I64_AND),
+        .I64Or => out.push_byte(OP_I64_OR),
+        .I64Xor => out.push_byte(OP_I64_XOR),
+        .I64Shl => out.push_byte(OP_I64_SHL),
+        .I64ShrS => out.push_byte(OP_I64_SHR_S),
+        .I64ShrU => out.push_byte(OP_I64_SHR_U),
+        .I64Rotl => out.push_byte(OP_I64_ROTL),
+        .I64Rotr => out.push_byte(OP_I64_ROTR),
+        .F32Abs => out.push_byte(OP_F32_ABS),
+        .F32Neg => out.push_byte(OP_F32_NEG),
+        .F32Sqrt => out.push_byte(OP_F32_SQRT),
+        .F32Add => out.push_byte(OP_F32_ADD),
+        .F32Sub => out.push_byte(OP_F32_SUB),
+        .F32Mul => out.push_byte(OP_F32_MUL),
+        .F32Div => out.push_byte(OP_F32_DIV),
+        .F32Min => out.push_byte(OP_F32_MIN),
+        .F32Max => out.push_byte(OP_F32_MAX),
+        .F64Abs => out.push_byte(OP_F64_ABS),
+        .F64Neg => out.push_byte(OP_F64_NEG),
+        .F64Sqrt => out.push_byte(OP_F64_SQRT),
+        .F64Add => out.push_byte(OP_F64_ADD),
+        .F64Sub => out.push_byte(OP_F64_SUB),
+        .F64Mul => out.push_byte(OP_F64_MUL),
+        .F64Div => out.push_byte(OP_F64_DIV),
+        .F64Min => out.push_byte(OP_F64_MIN),
+        .F64Max => out.push_byte(OP_F64_MAX),
+        .I32WrapI64 => out.push_byte(OP_I32_WRAP_I64),
+        .I64ExtendI32S => out.push_byte(OP_I64_EXTEND_I32_S),
+        .I64ExtendI32U => out.push_byte(OP_I64_EXTEND_I32_U),
+        .F32ConvertI32S => out.push_byte(OP_F32_CONVERT_I32_S),
+        .F32DemoteF64 => out.push_byte(OP_F32_DEMOTE_F64),
+        .F64ConvertI32S => out.push_byte(OP_F64_CONVERT_I32_S),
+        .F64PromoteF32 => out.push_byte(OP_F64_PROMOTE_F32),
+    }
+}
+
+priv fn wopt_append_bytes(mut dst: std.bytes.Bytes, src: std.bytes.Bytes) {
+    for i in 0u64..src.len() {
+        dst.push_byte(src.byte(i))
+    }
+}
+
+priv fn wopt_emit_section(mut out: std.bytes.Bytes, sec_id: u8, payload: std.bytes.Bytes) {
+    out.push_byte(sec_id)
+    wopt_encode_varuint32(mut out, payload.len().to_u32())
+    wopt_append_bytes(mut out, payload)
+}
+
+priv fn wopt_encode_name(mut out: std.bytes.Bytes, s: str) {
+    wopt_encode_varuint32(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn wopt_encode_module(m: ParsedModule, kept_customs: Vec<WoptCustomSec>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(WASM_MAGIC_0)
+    out.push_byte(WASM_MAGIC_1)
+    out.push_byte(WASM_MAGIC_2)
+    out.push_byte(WASM_MAGIC_3)
+    wopt_push_u32_le(mut out, WASM_VERSION)
+
+    // Section 1: Type
+    if m.types.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        wopt_encode_varuint32(mut sec, m.types.len().to_u32())
+        for i in 0u64..m.types.len() {
+            sec.push_byte(0x60u8)
+            wopt_encode_varuint32(mut sec, m.types[i].params.len().to_u32())
+            for p in 0u64..m.types[i].params.len() {
+                sec.push_byte(ValType.wire_byte(m.types[i].params[p]))
+            }
+            wopt_encode_varuint32(mut sec, m.types[i].results.len().to_u32())
+            for r in 0u64..m.types[i].results.len() {
+                sec.push_byte(ValType.wire_byte(m.types[i].results[r]))
+            }
+        }
+        wopt_emit_section(mut out, SEC_TYPE, sec)
+    }
+
+    // Section 2: Import
+    if m.imports.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        wopt_encode_varuint32(mut sec, m.imports.len().to_u32())
+        for i in 0u64..m.imports.len() {
+            wopt_encode_name(mut sec, m.imports[i].module_name)
+            wopt_encode_name(mut sec, m.imports[i].field_name)
+            sec.push_byte(0x00u8)
+            wopt_encode_varuint32(mut sec, m.imports[i].type_idx)
+        }
+        wopt_emit_section(mut out, SEC_IMPORT, sec)
+    }
+
+    // Section 3: Function
+    if m.funcs.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        wopt_encode_varuint32(mut sec, m.funcs.len().to_u32())
+        for i in 0u64..m.funcs.len() {
+            wopt_encode_varuint32(mut sec, m.funcs[i].type_idx)
+        }
+        wopt_emit_section(mut out, SEC_FUNCTION, sec)
+    }
+
+    // Section 5: Memory
+    match m.memory {
+        .Some(lim) => {
+            let sec = std.bytes.Bytes.new()
+            wopt_encode_varuint32(mut sec, 1u32)
+            match lim.max_pages {
+                .Some(mx) => {
+                    sec.push_byte(0x01u8)
+                    wopt_encode_varuint32(mut sec, lim.min_pages)
+                    wopt_encode_varuint32(mut sec, mx)
+                },
+                .None => {
+                    sec.push_byte(0x00u8)
+                    wopt_encode_varuint32(mut sec, lim.min_pages)
+                },
+            }
+            wopt_emit_section(mut out, SEC_MEMORY, sec)
+        },
+        .None => {},
+    }
+
+    // Section 6: Global
+    if m.globals.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        wopt_encode_varuint32(mut sec, m.globals.len().to_u32())
+        for i in 0u64..m.globals.len() {
+            let g = m.globals[i]
+            sec.push_byte(ValType.wire_byte(g.val_type))
+            sec.push_byte(if g.mutable { 0x01u8 } else { 0x00u8 })
+            match g.init_val {
+                .I32(v) => { sec.push_byte(OP_I32_CONST); wopt_encode_varsint32(mut sec, v) },
+                .I64(v) => { sec.push_byte(OP_I64_CONST); wopt_encode_varsint64(mut sec, v) },
+                .F32(v) => { sec.push_byte(OP_F32_CONST); wopt_push_u32_le(mut sec, v.to_bits()) },
+                .F64(v) => { sec.push_byte(OP_F64_CONST); wopt_push_u64_le(mut sec, v.to_bits()) },
+            }
+            sec.push_byte(OP_END)
+        }
+        wopt_emit_section(mut out, SEC_GLOBAL, sec)
+    }
+
+    // Section 7: Export
+    if m.exports.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        wopt_encode_varuint32(mut sec, m.exports.len().to_u32())
+        for i in 0u64..m.exports.len() {
+            wopt_encode_name(mut sec, m.exports[i].name)
+            let kb = match m.exports[i].kind {
+                .Func => 0x00u8,
+                .Table => 0x01u8,
+                .Memory => 0x02u8,
+                .Global => 0x03u8,
+            }
+            sec.push_byte(kb)
+            wopt_encode_varuint32(mut sec, m.exports[i].index)
+        }
+        wopt_emit_section(mut out, SEC_EXPORT, sec)
+    }
+
+    // Section 10: Code (with run-length compressed locals)
+    if m.funcs.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        wopt_encode_varuint32(mut sec, m.funcs.len().to_u32())
+        for i in 0u64..m.funcs.len() {
+            let f = m.funcs[i]
+            let param_count = m.types[f.type_idx.to_u64()].params.len()
+            let fbody = std.bytes.Bytes.new()
+
+            let run_counts: Vec<u32> = []
+            let run_types: Vec<ValType> = []
+            for li in param_count..f.local_types.len() {
+                let vt = f.local_types[li]
+                let rn = run_types.len()
+                if rn > 0u64 && run_types[rn - 1u64] == vt {
+                    run_counts[rn - 1u64] = run_counts[rn - 1u64] + 1u32
+                } else {
+                    run_counts.push(1u32)
+                    run_types.push(vt)
+                }
+            }
+            wopt_encode_varuint32(mut fbody, run_counts.len().to_u32())
+            for r in 0u64..run_counts.len() {
+                wopt_encode_varuint32(mut fbody, run_counts[r])
+                fbody.push_byte(ValType.wire_byte(run_types[r]))
+            }
+            for oi in 0u64..f.ops.len() {
+                wopt_encode_op(mut fbody, f.ops[oi])
+            }
+            fbody.push_byte(OP_END)
+            wopt_encode_varuint32(mut sec, fbody.len().to_u32())
+            wopt_append_bytes(mut sec, fbody)
+        }
+        wopt_emit_section(mut out, SEC_CODE, sec)
+    }
+
+    // Section 11: Data
+    if m.data.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        wopt_encode_varuint32(mut sec, m.data.len().to_u32())
+        for i in 0u64..m.data.len() {
+            wopt_encode_varuint32(mut sec, m.data[i].mem_idx)
+            sec.push_byte(OP_I32_CONST)
+            wopt_encode_varsint32(mut sec, m.data[i].offset.to_i32())
+            sec.push_byte(OP_END)
+            wopt_encode_varuint32(mut sec, m.data[i].bytes.len().to_u32())
+            wopt_append_bytes(mut sec, m.data[i].bytes)
+        }
+        wopt_emit_section(mut out, SEC_DATA, sec)
+    }
+
+    // Retained custom sections (id=0)
+    for i in 0u64..kept_customs.len() {
+        wopt_emit_section(mut out, SEC_CUSTOM, kept_customs[i].raw_payload)
+    }
+
+    move out
+}
+
+/// Optimizes a `.wasm` binary module in pure Blood and optionally re-validates the emitted bytes.
+pub fn optimize_wasm(
+    bytes: std.bytes.Bytes,
+    config: OptConfig,
+) -> Result<OptReport, ParseError> {
+    let bytes_before = bytes.len()
+    let parsed = parse_wasm_module(bytes, config.max_pages)?
+    let (kept_customs, custom_stripped) = wopt_scan_custom_sections(bytes, config)
+
+    let types_deduped = if config.dedup_types {
+        wopt_dedup_types(mut parsed)
+    } else {
+        0u64
+    }
+
+    let nops_removed = 0u64
+    let dead_ops_removed = 0u64
+    let constants_folded = 0u64
+    let locals_removed = 0u64
+    let passes_run = 0u32
+    let max_passes = if config.max_passes == 0u32 { 1u32 } else { config.max_passes }
+
+    while passes_run < max_passes {
+        passes_run += 1u32
+        let pass_changed = false
+        for fi in 0u64..parsed.funcs.len() {
+            let cur_ops = parsed.funcs[fi].ops.clone()
+            if config.remove_nops {
+                let (o1, nr) = wopt_remove_nops(cur_ops)
+                cur_ops = move o1
+                if nr > 0u64 {
+                    nops_removed += nr
+                    pass_changed = true
+                }
+            }
+            if config.eliminate_dead_code {
+                let (o2, dr) = wopt_eliminate_dead_tail(cur_ops)
+                cur_ops = move o2
+                if dr > 0u64 {
+                    dead_ops_removed += dr
+                    pass_changed = true
+                }
+            }
+            if config.fold_constants {
+                let (o3, cf) = wopt_peephole_fold(cur_ops)
+                cur_ops = move o3
+                if cf > 0u64 {
+                    constants_folded += cf
+                    pass_changed = true
+                }
+            }
+            parsed.funcs[fi].ops = move cur_ops
+            if config.compact_locals {
+                let param_count = parsed.types[parsed.funcs[fi].type_idx.to_u64()].params.len()
+                let lr = wopt_compact_func_locals(mut parsed.funcs[fi], param_count)
+                if lr > 0u64 {
+                    locals_removed += lr
+                    pass_changed = true
+                }
+            }
+        }
+        if !pass_changed {
+            break
+        }
+    }
+
+    let out_bytes = wopt_encode_module(parsed, kept_customs)
+    let revalidated = false
+    if config.revalidate {
+        let _ = parse_wasm_module(out_bytes, config.max_pages)?
+        revalidated = true
+    }
+
+    let bytes_after = out_bytes.len()
+    let bytes_saved = bytes_before.to_i64() - bytes_after.to_i64()
+    .Ok(OptReport {
+        bytes: move out_bytes,
+        stats: OptStats {
+            bytes_before: bytes_before,
+            bytes_after: bytes_after,
+            bytes_saved: bytes_saved,
+            custom_sections_stripped: custom_stripped,
+            types_deduped: types_deduped,
+            nops_removed: nops_removed,
+            dead_ops_removed: dead_ops_removed,
+            constants_folded: constants_folded,
+            locals_removed: locals_removed,
+            passes_run: passes_run,
+            revalidated: revalidated,
+        },
+    })
+}
+
+/// Formats `OptStats` as a deterministic canonical JSON object.
+pub fn OptStats.snapshot_json(s: OptStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"bytes_before\":")
+    out.push_u64(s.bytes_before)
+    out.push_str(",\"bytes_after\":")
+    out.push_u64(s.bytes_after)
+    out.push_str(",\"bytes_saved\":")
+    out.push_i64(s.bytes_saved)
+    out.push_str(",\"custom_sections_stripped\":")
+    out.push_u64(s.custom_sections_stripped)
+    out.push_str(",\"types_deduped\":")
+    out.push_u64(s.types_deduped)
+    out.push_str(",\"nops_removed\":")
+    out.push_u64(s.nops_removed)
+    out.push_str(",\"dead_ops_removed\":")
+    out.push_u64(s.dead_ops_removed)
+    out.push_str(",\"constants_folded\":")
+    out.push_u64(s.constants_folded)
+    out.push_str(",\"locals_removed\":")
+    out.push_u64(s.locals_removed)
+    out.push_str(",\"passes_run\":")
+    out.push_u64(s.passes_run.to_u64())
+    out.push_str(",\"revalidated\":")
+    out.push_str(if s.revalidated { "true" } else { "false" })
+    out.push_str("}")
+    wopt_bytes_to_str_lossy(out)
+}
