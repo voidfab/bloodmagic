@@ -423,7 +423,7 @@
 
 ## Graphics
 
-85 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+86 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -449,6 +449,7 @@
 | [`bm_discharge`](libs/gpu/bm_discharge/) | Experimental | Branching discharge that grows from a field, in the air or over a surface: lightning, nerves, roots |
 | [`bm_rainfall`](libs/gpu/bm_rainfall/) | Experimental | Rain on a clock that can stop and run back, with drops as lenses and rings on water, for shaders |
 | [`bm_ripples`](libs/gpu/bm_ripples/) | Experimental | Standing rings in a shaken basin and single rings that cross it, for shaders |
+| [`bm_footprints`](libs/gpu/bm_footprints/) | Experimental | A thin layer of dust that takes the prints of someone who walks, and lifts a little, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
