@@ -675,3 +675,41 @@ test("WebSocket transport validates loopback/wss URLs, sends agent.hello, handle
   assert.equal(bridgeGood.connected, false);
   assert.equal(LIMITS.MAX_CONTROLS, 512);
 });
+
+test("a canvas page that tells its own controls is asked and never guessed", () => {
+  const lines = [];
+  const canvas = new MockElement("canvas", { tabindex: "0", "aria-label": "Lab" }, { rect: { left: 100, top: 50, width: 200, height: 100 } });
+  canvas.width = 400;
+  canvas.height = 200;
+  canvas.bloodAgent = {
+    controls: () => [
+      { id: "save", kind: "button", label: "Save", enabled: true, hidden: false, value: null, bounds: { x: 40, y: 20, w: 80, h: 40 } },
+      { id: "gain", kind: "slider", label: "Gain", enabled: true, hidden: false, value: 0.5, min: 0, max: 1, step: 0.1 },
+      { id: "name", kind: "text_input", label: "Name", enabled: true, hidden: false, value: null },
+      { id: "day", kind: "select", label: "Day", enabled: true, hidden: true, value: { index: 0 }, options: ["Mon", "Tue"] },
+    ],
+    act: (line) => { lines.push(line); return { seq: lines.length, accepted: !line.includes("save"), error_code: line.includes("save") ? "needs_person" : "" }; },
+  };
+  const twin = new MockElement("button", { "data-key": "1", "aria-label": "Save" });
+  const body = new MockElement("body");
+  for (const el of [canvas, twin]) { body.children.push(el); el.parentNode = body; }
+  const doc = { body, title: "Lab", activeElement: canvas, querySelectorAll: (q) => (q === "canvas" ? [canvas] : []) };
+  const bridge = createAgentBridge({ window: null, document: doc });
+
+  const seen = bridge.discoverControls();
+  assert.deepEqual(seen.map((c) => c.id), ["save", "gain", "name", "day"]);
+  assert.deepEqual(seen[0].bounds, { x: 120, y: 60, w: 40, h: 20 });
+
+  const refused = bridge.dispatch({ action: "click", target: "Save" });
+  assert.equal(refused.accepted, false);
+  assert.equal(refused.error_code, "needs_person");
+  bridge.dispatch({ action: "step", target: "gain", delta: 2 });
+  bridge.dispatch({ action: "select_option", target: "day", label: 'Tu"e' });
+  assert.ok(!JSON.stringify([bridge.dispatch({ action: "type_text", target: "name", text: "my secret" }), bridge.getAuditLog()]).includes("secret"));
+  assert.deepEqual(lines, ["click save", "slider gain 0.7", 'choose day "Tu\\"e"', "text name my secret"]);
+
+  for (const action of [{ action: "key", key: "Enter" }, { action: "pointer_drag", target: "save", dx: 5 }, { action: "focus", target: "save" }]) {
+    assert.equal(bridge.dispatch(action).error_code, "unsupported");
+  }
+  assert.equal(lines.length, 4);
+});
