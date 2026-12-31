@@ -681,7 +681,7 @@ test("a canvas page that tells its own controls is asked and never guessed", () 
   const canvas = new MockElement("canvas", { tabindex: "0", "aria-label": "Lab" }, { rect: { left: 100, top: 50, width: 200, height: 100 } });
   canvas.width = 400;
   canvas.height = 200;
-  canvas.bloodAgent = {
+  canvas.bloodAgent = { now: {
     controls: () => [
       { id: "save", kind: "button", label: "Save", enabled: true, hidden: false, value: null, bounds: { x: 40, y: 20, w: 80, h: 40 } },
       { id: "gain", kind: "slider", label: "Gain", enabled: true, hidden: false, value: 0.5, min: 0, max: 1, step: 0.1 },
@@ -689,7 +689,7 @@ test("a canvas page that tells its own controls is asked and never guessed", () 
       { id: "day", kind: "select", label: "Day", enabled: true, hidden: true, value: { index: 0 }, options: ["Mon", "Tue"] },
     ],
     act: (line) => { lines.push(line); return { seq: lines.length, accepted: !line.includes("save"), error_code: line.includes("save") ? "needs_person" : "" }; },
-  };
+  } };
   const twin = new MockElement("button", { "data-key": "1", "aria-label": "Save" });
   const body = new MockElement("body");
   for (const el of [canvas, twin]) { body.children.push(el); el.parentNode = body; }
