@@ -115,7 +115,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-42 packages to build on. A core package depends only on other core packages.
+43 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -132,6 +132,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_light_controls`](libs/ui/bm_light_controls/) | Light dials, direct manipulation and signal strips |
 | [`bm_dock`](libs/ui/bm_dock/) | Split-tree docking and tab strips |
 | [`bm_charts`](libs/ui/bm_charts/) | Streaming lines, candles, bars and heatmaps |
+| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Animate moving destinations, shared controls, waves and local clocks |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Drag a control around a closed path through crossings and full turns |
 | [`bm_agent_control`](libs/ui/bm_agent_control/) | Control registry and command protocol for agents |
 | [`bm_folio`](libs/ui/bm_folio/) | Print layout with PNG and PDF output |
@@ -215,7 +216,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 408 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 495 libraries and 31 tools.
+The other 407 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 495 libraries and 31 tools.
 <!-- packages:end -->
 
 ## Native examples
