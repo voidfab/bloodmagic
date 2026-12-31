@@ -1470,6 +1470,117 @@ int32_t bm_device_new_texture_2d_ex(
     return BM_OK;
 }
 
+int32_t bm_device_new_texture_3d(
+    uint64_t device,
+    uint64_t width, uint64_t height, uint64_t depth,
+    uint32_t mip_levels,
+    uint32_t format, uint32_t usage, uint32_t storage,
+    uint64_t *out_texture) {
+    if (out_texture == NULL) {
+        bm_set_error("bm_device_new_texture_3d: null out_texture");
+        return BM_ERR_INVALID;
+    }
+    *out_texture = 0;
+    if (width == 0 || height == 0 || depth == 0 || width > 512 || height > 512 || depth > 512) {
+        bm_set_error("3D texture dimensions must be in 1..=512");
+        return BM_ERR_RANGE;
+    }
+    uint64_t max_side = width > height ? width : height;
+    if (depth > max_side) max_side = depth;
+    uint32_t max_mips = bm_max_mip_levels(max_side, 1);
+    if (mip_levels == 0 || mip_levels > max_mips) {
+        bm_set_error("mip_levels out of range for 3D texture dimensions");
+        return BM_ERR_RANGE;
+    }
+    // Metal ends the program for a 3D texture that holds depth.
+    if (format == BM_FORMAT_DEPTH32_FLOAT) {
+        bm_set_error("a 3D texture cannot hold depth");
+        return BM_ERR_RANGE;
+    }
+    MTLPixelFormat pf;
+    if (!bm_pixel_format_from_code(format, &pf)) {
+        bm_set_error("unsupported texture format");
+        return BM_ERR_RANGE;
+    }
+    uint32_t all_usage = BM_TEX_USAGE_SHADER_READ | BM_TEX_USAGE_SHADER_WRITE | BM_TEX_USAGE_RENDER_TARGET;
+    if (usage == 0 || (usage & ~all_usage) != 0) {
+        bm_set_error("invalid texture usage flags");
+        return BM_ERR_RANGE;
+    }
+    if (storage > BM_STORAGE_MANAGED) {
+        bm_set_error("unsupported texture storage mode");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)device;
+        if (dev == nil) {
+            bm_set_error("invalid device handle");
+            return BM_ERR_INVALID;
+        }
+        MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = MTLTextureType3D;
+        desc.pixelFormat = pf;
+        desc.width = (NSUInteger)width;
+        desc.height = (NSUInteger)height;
+        desc.depth = (NSUInteger)depth;
+        desc.mipmapLevelCount = (NSUInteger)mip_levels;
+        MTLTextureUsage mtl_usage = 0;
+        if (usage & BM_TEX_USAGE_SHADER_READ) mtl_usage |= MTLTextureUsageShaderRead;
+        if (usage & BM_TEX_USAGE_SHADER_WRITE) mtl_usage |= MTLTextureUsageShaderWrite;
+        if (usage & BM_TEX_USAGE_RENDER_TARGET) mtl_usage |= MTLTextureUsageRenderTarget;
+        desc.usage = mtl_usage;
+        if (storage == BM_STORAGE_PRIVATE) {
+            desc.storageMode = MTLStorageModePrivate;
+        } else if (storage == BM_STORAGE_MANAGED) {
+            desc.storageMode = MTLStorageModeManaged;
+        } else {
+            desc.storageMode = MTLStorageModeShared;
+        }
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+        if (tex == nil) {
+            bm_set_error("newTextureWithDescriptor (3D) failed");
+            return BM_ERR_API;
+        }
+        *out_texture = bm_keep(tex);
+    }
+    return BM_OK;
+}
+
+int32_t bm_texture_new_view(
+    uint64_t texture, uint32_t base_mip, uint32_t mip_count, uint64_t *out_view) {
+    if (out_view == NULL) {
+        bm_set_error("bm_texture_new_view: null out_view");
+        return BM_ERR_INVALID;
+    }
+    *out_view = 0;
+    if (mip_count == 0) {
+        bm_set_error("mip_count must be nonzero");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLTexture> tex = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
+        if (tex == nil) {
+            bm_set_error("invalid texture handle");
+            return BM_ERR_INVALID;
+        }
+        NSUInteger total = [tex mipmapLevelCount];
+        if ((NSUInteger)base_mip >= total || (NSUInteger)mip_count > total - (NSUInteger)base_mip) {
+            bm_set_error("texture view mip range out of bounds");
+            return BM_ERR_RANGE;
+        }
+        id<MTLTexture> view = [tex newTextureViewWithPixelFormat:[tex pixelFormat]
+                                                     textureType:[tex textureType]
+                                                          levels:NSMakeRange((NSUInteger)base_mip, (NSUInteger)mip_count)
+                                                          slices:NSMakeRange(0, [tex arrayLength])];
+        if (view == nil) {
+            bm_set_error("newTextureViewWithPixelFormat failed");
+            return BM_ERR_API;
+        }
+        *out_view = bm_keep(view);
+    }
+    return BM_OK;
+}
+
 uint64_t bm_texture_mip_levels(uint64_t texture) {
     id<MTLTexture> t = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
     return t == nil ? 0 : (uint64_t)[t mipmapLevelCount];
@@ -2668,6 +2779,62 @@ int32_t bm_device_new_sampler_ex(
     return BM_OK;
 }
 
+int32_t bm_device_new_sampler_3d(
+    uint64_t device,
+    uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,
+    uint32_t address_s, uint32_t address_t, uint32_t address_r,
+    uint32_t max_anisotropy,
+    uint64_t *out_sampler) {
+    if (out_sampler == NULL) {
+        bm_set_error("bm_device_new_sampler_3d: null out_sampler");
+        return BM_ERR_INVALID;
+    }
+    *out_sampler = 0;
+    MTLSamplerMinMagFilter min_f, mag_f;
+    MTLSamplerMipFilter mip_f;
+    MTLSamplerAddressMode addr_s, addr_t, addr_r;
+    if (!bm_min_mag_filter(min_filter, &min_f) || !bm_min_mag_filter(mag_filter, &mag_f)) {
+        bm_set_error("unsupported sampler min/mag filter");
+        return BM_ERR_RANGE;
+    }
+    if (!bm_mip_filter_from_code(mip_filter, &mip_f)) {
+        bm_set_error("unsupported sampler mip filter");
+        return BM_ERR_RANGE;
+    }
+    if (!bm_address_mode_from_code(address_s, &addr_s)
+        || !bm_address_mode_from_code(address_t, &addr_t)
+        || !bm_address_mode_from_code(address_r, &addr_r)) {
+        bm_set_error("unsupported sampler address mode");
+        return BM_ERR_RANGE;
+    }
+    if (max_anisotropy < 1 || max_anisotropy > 16) {
+        bm_set_error("max_anisotropy must be in 1..=16");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)device;
+        if (dev == nil) {
+            bm_set_error("invalid device handle");
+            return BM_ERR_INVALID;
+        }
+        MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
+        desc.minFilter = min_f;
+        desc.magFilter = mag_f;
+        desc.mipFilter = mip_f;
+        desc.sAddressMode = addr_s;
+        desc.tAddressMode = addr_t;
+        desc.rAddressMode = addr_r;
+        desc.maxAnisotropy = (NSUInteger)max_anisotropy;
+        id<MTLSamplerState> s = [dev newSamplerStateWithDescriptor:desc];
+        if (s == nil) {
+            bm_set_error("newSamplerStateWithDescriptor failed");
+            return BM_ERR_API;
+        }
+        *out_sampler = bm_keep(s);
+    }
+    return BM_OK;
+}
+
 int32_t bm_device_new_depth_stencil_state(
     uint64_t device, uint32_t compare, int32_t depth_write_enabled, uint64_t *out_state) {
     if (out_state == NULL) {
@@ -2737,9 +2904,133 @@ static void bm_apply_blend_mode(MTLRenderPipelineColorAttachmentDescriptor *att,
             att.sourceAlphaBlendFactor = MTLBlendFactorOne;
             att.destinationAlphaBlendFactor = MTLBlendFactorOne;
             break;
+        case BM_BLEND_COVER:
+            att.blendingEnabled = YES;
+            att.rgbBlendOperation = MTLBlendOperationAdd;
+            att.alphaBlendOperation = MTLBlendOperationAdd;
+            att.sourceRGBBlendFactor = MTLBlendFactorOne;
+            att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            att.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            break;
+        case BM_BLEND_TINT:
+            att.blendingEnabled = YES;
+            att.rgbBlendOperation = MTLBlendOperationAdd;
+            att.alphaBlendOperation = MTLBlendOperationAdd;
+            att.sourceRGBBlendFactor = MTLBlendFactorOne;
+            att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            att.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+            break;
+        case BM_BLEND_SHADE:
+            att.blendingEnabled = YES;
+            att.rgbBlendOperation = MTLBlendOperationAdd;
+            att.alphaBlendOperation = MTLBlendOperationAdd;
+            att.sourceRGBBlendFactor = MTLBlendFactorZero;
+            att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            att.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            break;
+        case BM_BLEND_PEAK:
+            att.blendingEnabled = YES;
+            att.rgbBlendOperation = MTLBlendOperationMax;
+            att.alphaBlendOperation = MTLBlendOperationMax;
+            att.sourceRGBBlendFactor = MTLBlendFactorOne;
+            att.destinationRGBBlendFactor = MTLBlendFactorOne;
+            att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+            break;
+        case BM_BLEND_STRAIGHT:
+            att.blendingEnabled = YES;
+            att.rgbBlendOperation = MTLBlendOperationAdd;
+            att.alphaBlendOperation = MTLBlendOperationAdd;
+            att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            break;
         default:
             break;
     }
+}
+
+int32_t bm_device_new_render_pipeline_ex(
+    uint64_t device,
+    uint64_t vs_fn, uint64_t fs_fn,
+    const uint32_t *color_formats, size_t color_count,
+    uint32_t depth_format, uint32_t sample_count,
+    const uint32_t *blend_modes, size_t blend_count,
+    int32_t alpha_to_coverage,
+    uint64_t *out_pipeline) {
+    if (out_pipeline == NULL) {
+        bm_set_error("bm_device_new_render_pipeline_ex: null out_pipeline");
+        return BM_ERR_INVALID;
+    }
+    *out_pipeline = 0;
+    if (color_formats == NULL || color_count == 0 || color_count > 4) {
+        bm_set_error("render pipeline requires 1..=4 color attachments");
+        return BM_ERR_RANGE;
+    }
+    if (blend_modes == NULL || blend_count != color_count) {
+        bm_set_error("blend_modes count must match color_formats count");
+        return BM_ERR_RANGE;
+    }
+    if (!bm_valid_sample_count(sample_count)) {
+        bm_set_error("sample_count must be 1, 2, 4, or 8");
+        return BM_ERR_RANGE;
+    }
+    for (size_t i = 0; i < blend_count; i++) {
+        if (blend_modes[i] > BM_BLEND_STRAIGHT) {
+            bm_set_error("unsupported blend mode");
+            return BM_ERR_RANGE;
+        }
+    }
+    MTLPixelFormat depth_pf = MTLPixelFormatInvalid;
+    if (depth_format != 0) {
+        if (!bm_pixel_format_from_code(depth_format, &depth_pf) || !bm_is_depth_format(depth_pf)) {
+            bm_set_error("depth_format must be 0 (none) or Depth32Float (7)");
+            return BM_ERR_RANGE;
+        }
+    }
+    MTLPixelFormat cformats[4];
+    for (size_t i = 0; i < color_count; i++) {
+        if (!bm_pixel_format_from_code(color_formats[i], &cformats[i]) || bm_is_depth_format(cformats[i])) {
+            bm_set_error("invalid color attachment pixel format");
+            return BM_ERR_RANGE;
+        }
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)device;
+        id<MTLFunction> vs = (__bridge id<MTLFunction>)(void *)(uintptr_t)vs_fn;
+        id<MTLFunction> fs = (__bridge id<MTLFunction>)(void *)(uintptr_t)fs_fn;
+        if (dev == nil || vs == nil || fs == nil) {
+            bm_set_error("invalid device, vertex function, or fragment function handle");
+            return BM_ERR_INVALID;
+        }
+        if (sample_count > 1 && ![dev supportsTextureSampleCount:(NSUInteger)sample_count]) {
+            bm_set_error("device does not support requested sample_count");
+            return BM_ERR_UNSUPPORTED;
+        }
+        MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs;
+        desc.fragmentFunction = fs;
+        desc.rasterSampleCount = (NSUInteger)sample_count;
+        desc.alphaToCoverageEnabled = alpha_to_coverage ? YES : NO;
+        desc.depthAttachmentPixelFormat = depth_pf;
+        for (size_t i = 0; i < color_count; i++) {
+            MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[i];
+            att.pixelFormat = cformats[i];
+            bm_apply_blend_mode(att, blend_modes[i]);
+        }
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pipe = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (pipe == nil) {
+            bm_set_nserror(err, "newRenderPipelineStateWithDescriptor failed");
+            return BM_ERR_COMPILE;
+        }
+        *out_pipeline = bm_keep(pipe);
+    }
+    return BM_OK;
 }
 
 int32_t bm_device_new_render_pipeline(
@@ -2762,7 +3053,7 @@ int32_t bm_device_new_render_pipeline(
         bm_set_error("sample_count must be 1, 2, 4, or 8");
         return BM_ERR_RANGE;
     }
-    if (blend_mode > BM_BLEND_ADDITIVE) {
+    if (blend_mode > BM_BLEND_STRAIGHT) {
         bm_set_error("unsupported blend mode");
         return BM_ERR_RANGE;
     }
@@ -3156,6 +3447,61 @@ int32_t bm_render_set_fragment_sampler(uint64_t encoder, uint64_t index, uint64_
     return BM_OK;
 }
 
+int32_t bm_render_set_vertex_texture(uint64_t encoder, uint64_t index, uint64_t texture) {
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLTexture> t = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
+        if (enc == nil || t == nil) {
+            bm_set_error("invalid render encoder or texture handle");
+            return BM_ERR_INVALID;
+        }
+        if (index >= 31) {
+            bm_set_error("texture index must be < 31");
+            return BM_ERR_RANGE;
+        }
+        [enc setVertexTexture:t atIndex:(NSUInteger)index];
+    }
+    return BM_OK;
+}
+
+int32_t bm_render_set_vertex_sampler(uint64_t encoder, uint64_t index, uint64_t sampler) {
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLSamplerState> s = (__bridge id<MTLSamplerState>)(void *)(uintptr_t)sampler;
+        if (enc == nil || s == nil) {
+            bm_set_error("invalid render encoder or sampler handle");
+            return BM_ERR_INVALID;
+        }
+        if (index >= 16) {
+            bm_set_error("sampler index must be < 16");
+            return BM_ERR_RANGE;
+        }
+        [enc setVertexSamplerState:s atIndex:(NSUInteger)index];
+    }
+    return BM_OK;
+}
+
+int32_t bm_render_set_front_facing_winding(uint64_t encoder, uint32_t winding) {
+    MTLWinding w;
+    if (winding == 0) {
+        w = MTLWindingClockwise;
+    } else if (winding == 1) {
+        w = MTLWindingCounterClockwise;
+    } else {
+        bm_set_error("unsupported front facing winding");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)(void *)(uintptr_t)encoder;
+        if (enc == nil) {
+            bm_set_error("invalid render encoder handle");
+            return BM_ERR_INVALID;
+        }
+        [enc setFrontFacingWinding:w];
+    }
+    return BM_OK;
+}
+
 static BOOL bm_primitive_type_from_code(uint32_t code, MTLPrimitiveType *out) {
     switch (code) {
         case BM_PRIM_POINT: *out = MTLPrimitiveTypePoint; return YES;
@@ -3240,6 +3586,88 @@ int32_t bm_render_draw_indexed(
                        indexBuffer:buf
                  indexBufferOffset:(NSUInteger)index_buffer_offset
                      instanceCount:(NSUInteger)instance_count];
+    }
+    return BM_OK;
+}
+
+int32_t bm_render_draw_instanced(
+    uint64_t encoder, uint32_t prim_type, uint64_t vertex_start, uint64_t vertex_count,
+    uint64_t instance_count, uint64_t base_instance) {
+    MTLPrimitiveType pt;
+    if (!bm_primitive_type_from_code(prim_type, &pt)) {
+        bm_set_error("unsupported primitive type");
+        return BM_ERR_RANGE;
+    }
+    if (vertex_count == 0 || instance_count == 0) {
+        bm_set_error("vertex_count and instance_count must be nonzero");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)(void *)(uintptr_t)encoder;
+        if (enc == nil) {
+            bm_set_error("invalid render encoder handle");
+            return BM_ERR_INVALID;
+        }
+        [enc drawPrimitives:pt
+                vertexStart:(NSUInteger)vertex_start
+                vertexCount:(NSUInteger)vertex_count
+              instanceCount:(NSUInteger)instance_count
+               baseInstance:(NSUInteger)base_instance];
+    }
+    return BM_OK;
+}
+
+int32_t bm_render_draw_indexed_instanced(
+    uint64_t encoder, uint32_t prim_type, uint64_t index_count, uint32_t index_type,
+    uint64_t index_buffer, uint64_t index_buffer_offset,
+    uint64_t instance_count, int64_t base_vertex, uint64_t base_instance) {
+    MTLPrimitiveType pt;
+    if (!bm_primitive_type_from_code(prim_type, &pt)) {
+        bm_set_error("unsupported primitive type");
+        return BM_ERR_RANGE;
+    }
+    MTLIndexType it;
+    uint64_t elem_size;
+    switch (index_type) {
+        case BM_INDEX_UINT16: it = MTLIndexTypeUInt16; elem_size = 2; break;
+        case BM_INDEX_UINT32: it = MTLIndexTypeUInt32; elem_size = 4; break;
+        default:
+            bm_set_error("unsupported index type");
+            return BM_ERR_RANGE;
+    }
+    if (index_count == 0 || instance_count == 0) {
+        bm_set_error("index_count and instance_count must be nonzero");
+        return BM_ERR_RANGE;
+    }
+    if ((index_buffer_offset % elem_size) != 0) {
+        bm_set_error("index_buffer_offset must be aligned to index element size");
+        return BM_ERR_RANGE;
+    }
+    if (index_count > UINT64_MAX / elem_size) {
+        bm_set_error("index byte count overflow");
+        return BM_ERR_RANGE;
+    }
+    uint64_t index_bytes = index_count * elem_size;
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)index_buffer;
+        if (enc == nil || buf == nil) {
+            bm_set_error("invalid render encoder or index buffer handle");
+            return BM_ERR_INVALID;
+        }
+        uint64_t total = (uint64_t)[buf length];
+        if (index_buffer_offset > total || index_bytes > total - index_buffer_offset) {
+            bm_set_error("index buffer range out of bounds");
+            return BM_ERR_RANGE;
+        }
+        [enc drawIndexedPrimitives:pt
+                        indexCount:(NSUInteger)index_count
+                         indexType:it
+                       indexBuffer:buf
+                 indexBufferOffset:(NSUInteger)index_buffer_offset
+                     instanceCount:(NSUInteger)instance_count
+                        baseVertex:(NSInteger)base_vertex
+                      baseInstance:(NSUInteger)base_instance];
     }
     return BM_OK;
 }
