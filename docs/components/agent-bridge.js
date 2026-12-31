@@ -778,7 +778,7 @@ export function createAgentBridge(options = {}) {
   function toldControls(canvas) {
     const r = readBounds(canvas);
     const kx = r.w / (canvas.width || 1), ky = r.h / (canvas.height || 1);
-    return canvas.bloodAgent.controls().map((c) => ({
+    return (canvas.bloodAgent.now?.controls() ?? []).map((c) => ({
       min: null, max: null, step: null, options: null, active_tab: null,
       ...c,
       kind: KIND_ALIASES[c.kind] || c.kind,
@@ -1312,7 +1312,7 @@ export function createAgentBridge(options = {}) {
     if (resolved.told) {
       const line = actLine(action, rawAction, descriptor);
       if (line === null) return finishOutcome(action, descriptor.id, false, "unsupported", null);
-      const said = el.bloodAgent.act(line);
+      const said = el.bloodAgent.now.act(line);
       if (said.accepted) focusedId = descriptor.id;
       return finishOutcome(action, descriptor.id, said.accepted, said.error_code, null, { page: said });
     }
@@ -1950,10 +1950,10 @@ export function createAgentBridge(options = {}) {
         case "agent.wait": {
           const page = pageAgent()?.bloodAgent;
           if (!page) throw new Error("This page has no controls that tell of themselves");
-          if (request.method === "agent.read") result = { text: page.read(params) };
-          else if (request.method === "agent.rows") result = { text: page.rows(String(params.target ?? ""), Number(params.from) || 0) };
+          if (request.method === "agent.read") result = { text: await page.read(params) };
+          else if (request.method === "agent.rows") result = { text: await page.rows(String(params.target ?? ""), Number(params.from) || 0) };
           else if (request.method === "agent.wait") result = await page.wait(Number(params.seq) || 0, params.timeout_ms);
-          else result = page.act(String(params.line ?? ""));
+          else result = await page.act(String(params.line ?? ""));
           break;
         }
         case "agent.run_macro": {
