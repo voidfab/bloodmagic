@@ -1,0 +1,246 @@
+namespace bm_shoot
+
+priv struct ClothKernel {
+    name: str
+    pipe: metal.Pipeline
+    wg: (u64, u64, u64)
+}
+
+priv fn find_kernel_idx(ks: [ClothKernel], name: str) -> Option<u64> {
+    for i in 0u64..ks.len {
+        if ks[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn compile_cloth_wgsl(wgsl: str, label: str, strict: bool) -> CompiledMsl fails { ShootError } {
+    if strict {
+        let (m, info) = parse_and_validate_wgsl_strict(wgsl, label)?
+        translate_module_msl(m, info, [], label, true)?
+    } else {
+        compile_wgsl_to_msl(wgsl, [], label)?
+    }
+}
+
+priv fn load_cloth_wgsl(spec: bm_visual_craft.ClothSpec, root: str) -> str needs { std.sys.Fs } fails { ShootError } {
+    let out = load_wgsl_files(spec.files, root)?
+    if !spec.text.is_empty() {
+        if !out.is_empty() { out.push("\n") }
+        out.push(spec.text)
+    }
+    out
+}
+
+priv fn collect_kernel_names(spec: bm_visual_craft.ClothSpec) -> Vec<str> {
+    let names: Vec<str> = []
+    for d in spec.first_dispatches { if !names.contains(d.kernel) { names.push(d.kernel.clone()) } }
+    for d in spec.step_dispatches { if !names.contains(d.kernel) { names.push(d.kernel.clone()) } }
+    for d in spec.draw_dispatches { if !names.contains(d.kernel) { names.push(d.kernel.clone()) } }
+    move names
+}
+
+priv fn dispatch_cloth_list(
+    q: metal.Queue,
+    bufs: [metal.Buffer],
+    extra8: Option<view metal.Buffer>,
+    sizes: [u32],
+    size_slots: [u32],
+    ks: [ClothKernel],
+    ds: [bm_visual_craft.ClothDispatch],
+) -> u64 needs { metal.MetalSys } fails { metal.Error } {
+    if ds.is_empty() { return 0u64 }
+    let cb = q.new_command_buffer()?
+    defer { metal.CommandBuffer.close(move cb) }
+    let cenc = cb.compute_encoder()?
+    defer { metal.Encoder.close(move cenc) }
+    let slot_sizes: Map<u32, u32> = Map.new()
+    for i in 0u64..sizes.len {
+        let _ = slot_sizes.insert(i.to_u32(), sizes[i])
+    }
+    let sz_bytes: Vec<u8> = if !size_slots.is_empty() { build_sizes_bytes(size_slots, slot_sizes) } else { [] }
+    for d in ds {
+        let .Some(ki) = find_kernel_idx(ks, d.kernel) else { continue }
+        cenc.set_pipeline(ks[ki].pipe)?
+        for bi in 0u64..bufs.len {
+            cenc.set_buffer(bi, bufs[bi], 0u64)?
+        }
+        if extra8 is .Some(b8) {
+            cenc.set_buffer(bufs.len, b8, 0u64)?
+        }
+        if !sz_bytes.is_empty() {
+            cenc.set_bytes(SIZES_BUFFER_SLOT.to_u64(), sz_bytes)?
+        }
+        let (tx, ty, tz) = ks[ki].wg
+        cenc.dispatch(d.x.to_u64(), d.y.to_u64(), 1u64, tx, ty, tz)?
+    }
+    cenc.end()?
+    cb.commit()?
+    cb.wait()?
+    cb.gpu_time_ns()
+}
+
+pub fn run_cloth_into_store(
+    dev: metal.Device,
+    q: metal.Queue,
+    spec: bm_visual_craft.ClothSpec,
+    root: str,
+    uniforms_seq: [Vec<u8>],
+    store0: metal.Buffer,
+    strict: bool,
+) -> f64 needs { metal.MetalSys, std.sys.Fs } fails { ShootError } {
+    let wgsl = load_cloth_wgsl(spec, root)?
+    let cm = compile_cloth_wgsl(wgsl, "cloth:solver", strict)?
+    let k_names = collect_kernel_names(spec)
+    for kn in k_names {
+        if (try cm.entry_errors.get(kn)) is .Ok(err) {
+            fail ShootError { message: "cloth kernel ${kn}: ${err}" }
+        }
+    }
+    let ks: Vec<ClothKernel> = []
+    let owned_bufs: Vec<metal.Buffer> = []
+    let res = try {
+        let lib = dev.new_library(cm.text)?
+        defer { metal.Library.close(move lib) }
+        for kn in k_names {
+            let fn_h = lib.new_function(cm.entry_names.get(kn) ?? kn)?
+            defer { metal.Function.close(move fn_h) }
+            let pipe = dev.new_pipeline(fn_h)?
+            let wg = cm.workgroups.get(kn) ?? (64u64, 1u64, 1u64)
+            ks.push(ClothKernel { name: kn.clone(), pipe: move pipe, wg })
+        }
+        let sizes: Vec<u32> = []
+        for i in 0u64..8u64 {
+            let sz = if spec.sizes[i] < 16u64 { 16u64 } else { spec.sizes[i] }
+            let b = dev.new_buffer(sz)?
+            if i == 3u64 && !spec.pattern.is_empty() {
+                b.write(0u64, spec.pattern)?
+            } else {
+                let z: Vec<u8> = Vec.filled(sz, 0u8)
+                b.write(0u64, z)?
+            }
+            owned_bufs.push(move b)
+            sizes.push(spec.sizes[i].to_u32())
+        }
+        sizes.push(spec.sizes[8].to_u32())
+        let gpu_ns = 0u64
+        for si in 0u64..uniforms_seq.len {
+            owned_bufs[0].write(0u64, uniforms_seq[si])?
+            let ds = if si == 0u64 { spec.first_dispatches } else { spec.step_dispatches }
+            gpu_ns += dispatch_cloth_list(q, owned_bufs, .Some(store0), sizes, cm.size_slots, ks, ds)?
+        }
+        gpu_ns.to_f64() / 1_000_000.0
+    }
+    for k in ks { metal.Pipeline.close(move k.pipe) }
+    for b in owned_bufs { metal.Buffer.close(move b) }
+    match res {
+        .Ok(ms) => ms,
+        .Err(e) => fail ShootError { message: "cloth metal: ${e.message}" },
+    }
+}
+
+pub fn render_cloak_study(
+    dev: metal.Device,
+    q: metal.Queue,
+    spec: bm_visual_craft.ClothSpec,
+    root: str,
+    width: u32,
+    height: u32,
+    uniforms_seq: [Vec<u8>],
+    settle_draws: u64,
+    strict: bool,
+) -> (Vec<u8>, f64) needs { metal.MetalSys, std.sys.Fs } fails { ShootError } {
+    let wgsl = load_cloth_wgsl(spec, root)?
+    let cm = compile_cloth_wgsl(wgsl, "cloak:solver", strict)?
+    let pm = compile_cloth_wgsl(spec.present_wgsl, "cloak:present", strict)?
+    let k_names = collect_kernel_names(spec)
+    for kn in k_names {
+        if (try cm.entry_errors.get(kn)) is .Ok(err) {
+            fail ShootError { message: "cloak kernel ${kn}: ${err}" }
+        }
+    }
+    if (try pm.entry_errors.get("vs_main")) is .Ok(err) { fail ShootError { message: "cloak vs_main: ${err}" } }
+    if (try pm.entry_errors.get("fs_main")) is .Ok(err) { fail ShootError { message: "cloak fs_main: ${err}" } }
+
+    let ks: Vec<ClothKernel> = []
+    let bufs: Vec<metal.Buffer> = []
+    let res = try {
+        let clib = dev.new_library(cm.text)?
+        defer { metal.Library.close(move clib) }
+        for kn in k_names {
+            let fn_h = clib.new_function(cm.entry_names.get(kn) ?? kn)?
+            defer { metal.Function.close(move fn_h) }
+            let pipe = dev.new_pipeline(fn_h)?
+            let wg = cm.workgroups.get(kn) ?? (64u64, 1u64, 1u64)
+            ks.push(ClothKernel { name: kn.clone(), pipe: move pipe, wg })
+        }
+        let plib = dev.new_library(pm.text)?
+        defer { metal.Library.close(move plib) }
+        let fvs = plib.new_function(pm.entry_names.get("vs_main") ?? "vs_main")?
+        defer { metal.Function.close(move fvs) }
+        let ffs = plib.new_function(pm.entry_names.get("fs_main") ?? "fs_main")?
+        defer { metal.Function.close(move ffs) }
+        let p_show = dev.new_render_pipeline(fvs, ffs, [.Rgba8Unorm], .None, 1u32, .Opaque, false)?
+        defer { metal.RenderPipeline.close(move p_show) }
+
+        let sizes: Vec<u32> = []
+        for i in 0u64..9u64 {
+            let sz = if spec.sizes[i] < 16u64 { 16u64 } else { spec.sizes[i] }
+            let b = dev.new_buffer(sz)?
+            if i == 3u64 && !spec.pattern.is_empty() {
+                b.write(0u64, spec.pattern)?
+            } else {
+                let z: Vec<u8> = Vec.filled(sz, 0u8)
+                b.write(0u64, z)?
+            }
+            bufs.push(move b)
+            sizes.push(spec.sizes[i].to_u32())
+        }
+
+        let gpu_ns = 0u64
+        let n_steps = uniforms_seq.len
+        let draw_from = if n_steps > settle_draws { n_steps - settle_draws } else { 0u64 }
+        for si in 0u64..n_steps {
+            bufs[0].write(0u64, uniforms_seq[si])?
+            let ds = if si == 0u64 { spec.first_dispatches } else { spec.step_dispatches }
+            gpu_ns += dispatch_cloth_list(q, bufs, .None, sizes, cm.size_slots, ks, ds)?
+            if si >= draw_from && !spec.draw_dispatches.is_empty() {
+                gpu_ns += dispatch_cloth_list(q, bufs, .None, sizes, cm.size_slots, ks, spec.draw_dispatches)?
+            }
+        }
+
+        let copy = dev.new_texture_2d_ex(width.to_u64(), height.to_u64(), 1u32, 1u32, .Rgba8Unorm,
+            metal.TextureUsage { shader_read: true, shader_write: false, render_target: true }, .Shared)?
+        defer { metal.Texture.close(move copy) }
+        let cb = q.new_command_buffer()?
+        defer { metal.CommandBuffer.close(move cb) }
+        let att = metal.ColorAttachment {
+            texture: copy,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0,
+        }
+        let enc = cb.render_encoder([att], .None)?
+        defer { metal.RenderEncoder.close(move enc) }
+        enc.set_pipeline(p_show)?
+        enc.set_vertex_buffer(0u64, bufs[0], 0u64)?
+        enc.set_fragment_buffer(0u64, bufs[0], 0u64)?
+        enc.set_vertex_buffer(1u64, bufs[8], 0u64)?
+        enc.set_fragment_buffer(1u64, bufs[8], 0u64)?
+        enc.draw(.Triangle, 0u64, 3u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        gpu_ns += cb.gpu_time_ns()
+
+        let rgba: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4u64, 0u8)
+        copy.read(mut rgba)?
+        (move rgba, gpu_ns.to_f64() / 1_000_000.0)
+    }
+    for k in ks { metal.Pipeline.close(move k.pipe) }
+    for b in bufs { metal.Buffer.close(move b) }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail ShootError { message: "cloak metal: ${e.message}" },
+    }
+}
