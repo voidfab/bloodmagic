@@ -72,6 +72,8 @@ Use `./project_workspace --trails --memory` for the desktop replay, including re
 
 Open [Mount St. Helens](../web_project_studio/?dataset=trails). The workspace loads nine Forest Service sections with 3,162 vertices and a USGS elevation grid. **Monitor Ridge** starts with the cursor 3 km along the line. Drag across the lower plot or use **Distance**. The map follows the same station. Choose **Trail** to switch sections. Consecutive sections with the same trail name stay independent.
 
+On Monitor Ridge in the browser, choose **Walk here** or press **W** to open the current profile station at eye level. Only the public section number and distance cross between the two studios. [Stand at 3 km in Ridgeline](../web_threshold/?site=crater&view=hike&eye=1&station=3000) to follow this section at eye level, compare surface layers and [save a plan with photo stops](threshold.md#plan-a-virtual-hike). Both viewers use the original line. The denser terrain sample in Ridgeline can give a different height.
+
 Select a station on the route or plot and press **N** to pin the distance, longitude, latitude and height reference. Choose **Export** and **Trail measurements** to keep the sampled profile. A blank height indicates a missing measurement. Ground estimates derived from terrain can differ from a bridge, tunnel or actual tread. Check conditions and access with the land manager.
 
 For your own data, choose **Add**, then **Local dataset**.
