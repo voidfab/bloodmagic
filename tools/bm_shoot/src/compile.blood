@@ -1,0 +1,282 @@
+namespace bm_shoot
+
+pub const SIZES_BUFFER_SLOT: u8 = 30u8
+
+pub struct CompiledMsl {
+    pub text: str
+    pub entry_names: Map<str, str>
+    pub entry_errors: Map<str, str>
+    pub workgroups: Map<str, (u64, u64, u64)>
+    pub size_slots: Vec<u32>
+}
+
+priv fn type_needs_size(t: bnaga.Types, ty: bnaga.TypeId) -> bool {
+    match t.inner(ty) {
+        .Struct { members, .. } => members.len > 0u32 && t.inner(t.member(members, members.len - 1u32).ty) is .Array { size: .Dynamic, .. }
+        .Array { size: .Dynamic, .. } => true
+        .BindingArray { base, .. } => type_needs_size(t, base)
+        _ => false
+    }
+}
+
+priv fn build_entry_resources(m: bnaga.Module, info: bnaga.ModuleInfo, ep_idx: u64, needs_sizes: bool) -> bnaga.msl.EntryPointResources fails { ShootError } {
+    let resources: Vec<bnaga.msl.BoundResource> = []
+    let ep_uses = info.entry_points[ep_idx].global_uses
+    for gi in 0u64..m.globals.len() {
+        if gi < ep_uses.len() && ep_uses[gi] == 0u32 { continue }
+        let g = m.globals[gi]
+        let .Some(binding) = g.binding else { continue }
+        if binding.group != 0u32 {
+            fail ShootError { message: "unsupported bind group ${binding.group}" }
+        }
+        if binding.binding >= SIZES_BUFFER_SLOT.to_u32() {
+            fail ShootError { message: "binding slot ${binding.binding} exceeds Metal limit" }
+        }
+        let slot = binding.binding.to_u8()
+        let target: Option<bnaga.msl.BindTarget> = match g.space {
+            .Uniform => .Some(bnaga.msl.BindTarget { buffer: .Some(slot), mutable: false }),
+            .Storage { access } => .Some(bnaga.msl.BindTarget {
+                buffer: .Some(slot),
+                mutable: (access & bnaga.ACCESS_STORE) != 0u32 || (access & bnaga.ACCESS_ATOMIC) != 0u32,
+            }),
+            .Handle => match m.types.inner(g.ty) {
+                .Sampler { .. } => .Some(bnaga.msl.BindTarget { sampler: .Some(.Resource(slot)) }),
+                .Image { .. } => .Some(bnaga.msl.BindTarget { texture: .Some(slot) }),
+                _ => .None,
+            },
+            _ => .None,
+        }
+        if target is .Some(t) {
+            resources.push(bnaga.msl.BoundResource { binding, target: t })
+        }
+    }
+    bnaga.msl.EntryPointResources {
+        resources: move resources,
+        sizes_buffer: if needs_sizes { .Some(SIZES_BUFFER_SLOT) } else { .None },
+    }
+}
+
+pub fn parse_wgsl_syntax_only(wgsl: str, label: str) fails { ShootError } {
+    let _ = try { bnaga.wgsl.parse(wgsl, bnaga.wgsl.Options { capabilities: bnaga.CAP_DEFAULT })? } catch {
+        e => fail ShootError { message: "${label} wgsl parse: ${e.message}" }
+    }
+}
+
+pub fn parse_and_lower_wgsl(wgsl: str, label: str) -> (bnaga.Module, bnaga.ModuleInfo) fails { ShootError } {
+    let parsed = try { bnaga.wgsl.parse(wgsl, bnaga.wgsl.Options {})? } catch {
+        e => fail ShootError { message: "${label} wgsl parse: ${e.message}" }
+    }
+    let module = try { bnaga.lower(parsed)? } catch {
+        e => fail ShootError { message: "${label} wgsl lower: ${e.message}" }
+    }
+    let info = try { bnaga.validate(module, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })? } catch {
+        e => fail ShootError { message: "${label} wgsl validate: ${std.text.join(e.chain, ": ")}" }
+    }
+    (move module, move info)
+}
+
+pub fn parse_and_validate_wgsl_strict(wgsl: str, label: str) -> (bnaga.Module, bnaga.ModuleInfo) fails { ShootError } {
+    let parsed = try { bnaga.wgsl.parse(wgsl, bnaga.wgsl.Options { capabilities: bnaga.CAP_DEFAULT })? } catch {
+        e => fail ShootError { message: "${label} wgsl parse: ${e.message}" }
+    }
+    let module = try { bnaga.lower(parsed)? } catch {
+        e => fail ShootError { message: "${label} wgsl lower: ${e.message}" }
+    }
+    let info = try { bnaga.validate(module, bnaga.ValidationOptions { flags: bnaga.CHECK_ALL, capabilities: bnaga.CAP_DEFAULT })? } catch {
+        e => fail ShootError { message: "${label} wgsl validate: ${std.text.join(e.chain, ": ")}" }
+    }
+    (move module, move info)
+}
+
+pub fn detect_standalone_entries(m: bnaga.Module) -> (str, str) fails { ShootError } {
+    let vs = ""
+    let fs = ""
+    for ep in m.entry_points {
+        match ep.stage {
+            .Vertex => { if vs.is_empty() || ep.name == "vs_main" || ep.name == "vs_quad" { vs = ep.name.clone() } }
+            .Fragment => { if fs.is_empty() || ep.name == "fs_main" { fs = ep.name.clone() } }
+            _ => {}
+        }
+    }
+    if vs.is_empty() || fs.is_empty() {
+        fail ShootError { message: "standalone WGSL needs @vertex and @fragment entry points (found vs='${vs}' fs='${fs}')" }
+    }
+    (vs, fs)
+}
+
+pub fn translate_module_msl(
+    base_module: bnaga.Module,
+    base_info: bnaga.ModuleInfo,
+    constants: [(str, f64)],
+    label: str,
+    strict_overrides: bool = false,
+) -> CompiledMsl fails { ShootError } {
+    let module = base_module.clone()
+    let info = base_info.clone()
+    if !constants.is_empty() || !module.overrides.is_empty() {
+        let pcs: Vec<bnaga.PipelineConstant> = []
+        for (k, v) in constants {
+            pcs.push(bnaga.PipelineConstant { key: k.clone(), value: v })
+        }
+        let spec = try { bnaga.specialize(module, .None, pcs)? } catch {
+            e => fail ShootError { message: "${label} specialize failed: ${e.text()}" }
+        }
+        if spec is .Some(s) {
+            module = s.module
+            info = s.info
+        }
+    }
+    if strict_overrides {
+        info = try { bnaga.validate(module, bnaga.ValidationOptions {
+            flags: bnaga.CHECK_ALL,
+            capabilities: bnaga.CAP_DEFAULT,
+            overrides_resolved: true,
+        })? } catch {
+            e => fail ShootError { message: "${label} strict validate: ${std.text.join(e.chain, ": ")}" }
+        }
+    }
+
+    let size_slots: Vec<u32> = []
+    for g in module.globals {
+        if type_needs_size(module.types, g.ty) {
+            match g.binding {
+                .Some(b) => size_slots.push(b.binding),
+                .None => size_slots.push(9999u32),
+            }
+        }
+    }
+    let needs_sizes = !size_slots.is_empty()
+
+    let opts = bnaga.msl.Options {
+        lang_version: bnaga.msl.Version { major: 2u8, minor: 4u8 },
+        fake_missing_bindings: false,
+        force_loop_bounding: false,
+    }
+    let workgroups: Map<str, (u64, u64, u64)> = Map.new()
+    for ep_idx in 0u64..module.entry_points.len() {
+        let ep = module.entry_points[ep_idx]
+        let res = build_entry_resources(module, info, ep_idx, needs_sizes)?
+        let _ = opts.per_entry_point.insert(ep.name.clone(), move res)
+        let wx = if ep.workgroup_size.x > 0u32 { ep.workgroup_size.x.to_u64() } else { 1u64 }
+        let wy = if ep.workgroup_size.y > 0u32 { ep.workgroup_size.y.to_u64() } else { 1u64 }
+        let wz = if ep.workgroup_size.z > 0u32 { ep.workgroup_size.z.to_u64() } else { 1u64 }
+        let _ = workgroups.insert(ep.name.clone(), (wx, wy, wz))
+    }
+
+    let out = try { bnaga.msl.write(module, info, opts, bnaga.msl.PipelineOptions {})? } catch {
+        e => fail ShootError { message: "${label} msl write: ${e.text()}" }
+    }
+    let msl_text = canonicalize_small_for_loops(out.text).replace("metal::pow(", "metal::powr(")
+    let entry_names: Map<str, str> = Map.new()
+    let entry_errors: Map<str, str> = Map.new()
+    for i in 0u64..module.entry_points.len() {
+        let orig = module.entry_points[i].name.clone()
+        if i < out.info.entry_point_names.len() {
+            match out.info.entry_point_names[i] {
+                .Ok(n) => { let _ = entry_names.insert(orig, n.clone()) }
+                .Err(err) => { let _ = entry_errors.insert(orig, err.text()) }
+            }
+        } else {
+            let _ = entry_names.insert(orig.clone(), orig)
+        }
+    }
+    CompiledMsl {
+        text: move msl_text,
+        entry_names: move entry_names,
+        entry_errors: move entry_errors,
+        workgroups: move workgroups,
+        size_slots: move size_slots,
+    }
+}
+
+priv fn leading_spaces(s: str) -> str {
+    let n = 0u64
+    let b = std.bytes.of_str(s)
+    while n < b.len() && b[n] == 32u8 { n += 1u64 }
+    s[0..n]
+}
+
+priv fn parse_small_i32(s: str) -> Option<i32> {
+    if s.is_empty() { return .None }
+    let neg = s.starts_with("-")
+    let body = if neg { s[1..s.len()] } else { s }
+    if body.is_empty() { return .None }
+    let v_opt: Option<u64> = try std.text.parse_u64(body)
+    let .Some(v) = v_opt else { return .None }
+    if v > 32u64 { return .None }
+    let iv = v.to_i32()
+    .Some(if neg { -iv } else { iv })
+}
+
+priv fn parse_int_assign(trimmed: str) -> Option<(str, str)> {
+    if !trimmed.starts_with("int ") || !trimmed.ends_with(";") { return .None }
+    let inner = trimmed[4..trimmed.len() - 1u64].clone()
+    let eq = inner.split(" = ")
+    if eq.len() != 2u64 { return .None }
+    .Some((eq[0].clone(), eq[1].clone()))
+}
+
+// Rewrite bnaga's peeled `bool loop_init = true; while(true) { ... }` small constant-bound integer loops
+// into canonical MSL `for (; v < K; v += 1) {` so Metal's LLVM unrolls and constant-folds them like Dawn/Tint.
+pub fn canonicalize_small_for_loops(src: str) -> str {
+    let lines = src.split("\n")
+    let n = lines.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        if i + 11u64 < n {
+            let l0 = lines[i].trim()
+            if l0.starts_with("bool loop_init") && l0.ends_with(" = true;")
+                && lines[i + 1u64].trim() == "while(true) {"
+                && lines[i + 5u64].trim() == "}"
+                && lines[i + 9u64].trim() == "} else {"
+                && lines[i + 10u64].trim() == "break;"
+                && lines[i + 11u64].trim() == "}"
+            {
+                let init_var = l0[5..l0.len() - 8u64].clone()
+                if lines[i + 2u64].trim() == "if (!${init_var}) {"
+                    && lines[i + 6u64].trim() == "${init_var} = false;"
+                {
+                    let a3 = parse_int_assign(lines[i + 3u64].trim())
+                    let a7 = parse_int_assign(lines[i + 7u64].trim())
+                    if a3 is .Some((tmp1, var_name)) && a7 is .Some((tmp2, var2)) && var_name == var2 {
+                        let l4 = lines[i + 4u64].trim()
+                        let l8 = lines[i + 8u64].trim()
+                        let expected_inc = "${var_name} = as_type<int>(as_type<uint>(${tmp1}) + as_type<uint>(1));"
+                        if l4 == expected_inc && l8.starts_with("if (${tmp2} ") && l8.ends_with(") {") {
+                            let cond_rest = l8[5u64 + tmp2.len()..l8.len() - 3u64].clone()
+                            let op = ""
+                            let bound_str = ""
+                            if cond_rest.starts_with("<= ") {
+                                op = "<="
+                                bound_str = cond_rest[3..cond_rest.len()].clone()
+                            } else if cond_rest.starts_with("< ") {
+                                op = "<"
+                                bound_str = cond_rest[2..cond_rest.len()].clone()
+                            }
+                            if !op.is_empty() {
+                                if parse_small_i32(bound_str) is .Some(bound_val) {
+                                    let ind = leading_spaces(lines[i])
+                                    if bound_val <= 10i32 {
+                                        out.push("${ind}#pragma clang loop unroll(full)")
+                                    }
+                                    out.push("${ind}for (; ${var_name} ${op} ${bound_str}; ${var_name} += 1) {")
+                                    i += 12u64
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn compile_wgsl_to_msl(wgsl: str, constants: [(str, f64)], label: str) -> CompiledMsl fails { ShootError } {
+    let (module, info) = parse_and_lower_wgsl(wgsl, label)?
+    translate_module_msl(module, info, constants, label)?
+}
