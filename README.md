@@ -97,13 +97,13 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 | **Workbenches** | [Chart Studio](https://voidfab.github.io/bloodmagic/web_chart_studio/) · [Node Graph](https://voidfab.github.io/bloodmagic/web_nodegraph_studio/) · [Timeline](https://voidfab.github.io/bloodmagic/web_timeline_studio/) · [Code Canvas](https://voidfab.github.io/bloodmagic/web_code_canvas/) · [Data Grid](https://voidfab.github.io/bloodmagic/web_datagrid_studio/) · [Dock](https://voidfab.github.io/bloodmagic/web_dock_studio/) |
 
 <details>
-<summary>11 experimental studios</summary>
+<summary>12 experimental studios</summary>
 
 These exercise one or more packages. They work, but they are test benches and may change or go away.
 
 | | Studios |
 | --- | --- |
-| **Interface components** | [Canvas Pro](https://voidfab.github.io/bloodmagic/web_canvas_pro/) · [Tree Studio](https://voidfab.github.io/bloodmagic/web_tree_studio/) · [Form Studio](https://voidfab.github.io/bloodmagic/web_form_studio/) · [Overlay Studio](https://voidfab.github.io/bloodmagic/web_overlay_studio/) · [Markdown Studio](https://voidfab.github.io/bloodmagic/web_markdown_studio/) · [Collab Studio](https://voidfab.github.io/bloodmagic/web_collab_studio/) |
+| **Interface components** | [Canvas Pro](https://voidfab.github.io/bloodmagic/web_canvas_pro/) · [Tree Studio](https://voidfab.github.io/bloodmagic/web_tree_studio/) · [Form Studio](https://voidfab.github.io/bloodmagic/web_form_studio/) · [Overlay Studio](https://voidfab.github.io/bloodmagic/web_overlay_studio/) · [Markdown Studio](https://voidfab.github.io/bloodmagic/web_markdown_studio/) · [Collab Studio](https://voidfab.github.io/bloodmagic/web_collab_studio/) · [Control Bench](https://voidfab.github.io/bloodmagic/web_control_bench/) |
 | **Graphics and motion** | [Daybreak](https://voidfab.github.io/bloodmagic/web_daybreak/) · [Motion Desk](https://voidfab.github.io/bloodmagic/web_motion_workshop/) · [Sacred Geometry](https://voidfab.github.io/bloodmagic/web_sacred_geometry/) · [Aetheria](https://voidfab.github.io/bloodmagic/web_signature_showcase/) |
 | **Science, maths and machine learning** | [Vision, CV & Document Studio](https://voidfab.github.io/bloodmagic/web_vision_cv/) |
 
