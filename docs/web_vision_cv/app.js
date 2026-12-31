@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-// VISION / CV · Computer Vision, Morphology, RANSAC & DaVinci HDR Darkroom (Zero-Import Blood WASM #85)
+// VISION / CV · Computer Vision, Morphology, RANSAC & HDR Darkroom (Zero-Import Blood WASM #85)
 
 import {
   loadImageFile,
   CameraFeed,
   gradeRgbaFrame,
-  computeDaVinciScopes,
+  computeScopes,
   downloadBlob,
 } from "../components/vision/vision_io.js";
 import {
@@ -14,7 +14,7 @@ import {
   drawMorphStage,
   drawRansacStage,
   drawColorHdrStage,
-} from "../components/vision/davinci_scopes.js";
+} from "../components/vision/vision_scopes.js";
 import { loadControls } from "../components/light/controls.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
@@ -52,8 +52,8 @@ const SCENE_NAMES = ["Checker", "Rings", "Rot-Box", "Facade"];
 const MORPH_SCENES = ["Cells", "PCB", "Gear", "Tri-Blob"];
 const CORNER_MODES = ["ALL", "HARRIS", "SHI-TOM", "FAST-9"];
 const MORPH_OPS = ["ERODE", "DILATE", "OPEN", "CLOSE", "GRAD"];
-const TM_NAMES = ["REINHARD", "REINHARD EXT", "ACES FILMIC", "AGX FILMIC", "UNCHARTED 2"];
-const TM_SHORT = ["REIN", "REIN-X", "ACES", "AgX", "UNCH2"];
+const TM_NAMES = ["REINHARD", "REINHARD EXT", "ACES FILMIC", "AGX FILMIC", "HABLE"];
+const TM_SHORT = ["REIN", "REIN-X", "ACES", "AgX", "HABLE"];
 
 const PARAM_IDS = {
   scene_preset: 1,
@@ -77,7 +77,7 @@ const TOOLS = [
   { name: "set_morph_op", description: "Set morphology operator (0=Erode, 1=Dilate, 2=Open, 3=Close, 4=Gradient).", inputSchema: { type: "object", properties: { op: { type: "number" } }, required: ["op"] } },
   { name: "set_outlier_pct", description: "Set RANSAC outlier contamination ratio (0..60%).", inputSchema: { type: "object", properties: { pct: { type: "number" } }, required: ["pct"] } },
   { name: "set_warp_tilt", description: "Set projective warp tilt (0.0..0.60).", inputSchema: { type: "object", properties: { tilt: { type: "number" } }, required: ["tilt"] } },
-  { name: "set_tonemap_op", description: "Set HDR tone mapper (0=Reinhard, 1=ReinhardExt, 2=ACES, 3=AgX, 4=Uncharted2).", inputSchema: { type: "object", properties: { op: { type: "number" } }, required: ["op"] } },
+  { name: "set_tonemap_op", description: "Set HDR tone mapper (0=Reinhard, 1=ReinhardExt, 2=ACES, 3=AgX, 4=Hable).", inputSchema: { type: "object", properties: { op: { type: "number" } }, required: ["op"] } },
   { name: "set_exposure_ev", description: "Set HDR exposure compensation (-3.0..+3.0 EV).", inputSchema: { type: "object", properties: { ev: { type: "number" } }, required: ["ev"] } },
   { name: "set_clahe_clip", description: "Set CLAHE clip limit (1.0..8.0).", inputSchema: { type: "object", properties: { clip: { type: "number" } }, required: ["clip"] } },
   { name: "set_param", description: "Set parameter pid (0..10) to val.", inputSchema: { type: "object", properties: { pid: { type: "number" }, val: { type: "number" } }, required: ["pid", "val"] } },
@@ -698,7 +698,7 @@ function syncUi() {
     const ciede = f[G.HDR_CIEDE_MEAN];
     const clipPct = liveMedia ? lastScopeMetrics.clipPct : f[G.HDR_CLIP_PCT];
 
-    if (eyebrow) eyebrow.textContent = "04 / DAVINCI RGB PARADE · HDR TONE MAPPING";
+    if (eyebrow) eyebrow.textContent = "04 / RGB PARADE · HDR TONE MAPPING";
     if (metric) metric.textContent = `ΔE ${ciede.toFixed(2)}`;
     if (stamp) {
       if (cameraFeed.active) [stamp.textContent, stamp.dataset.tone] = CAMERA_STAMP[cameraState] || CAMERA_STAMP.live;
@@ -752,7 +752,7 @@ function buildEdgesState(exportMode = false) {
       : `img:${activeMedia.name}:${cannyLow.toFixed(2)}:${cannyHigh.toFixed(2)}`;
     if (cachedEdge.key !== key) {
       const res = computeLiveEdges(activeMedia.rgba, activeMedia.width, activeMedia.height, cannyLow, cannyHigh);
-      const scopeData = computeDaVinciScopes(activeMedia.rgba, activeMedia.width, activeMedia.height, 96, 48);
+      const scopeData = computeScopes(activeMedia.rgba, activeMedia.width, activeMedia.height, 96, 48);
       cachedEdge = { key, dstRgba: res.dstRgba, scopeData, edgeTotal: res.edgeTotal, meanGrad: res.meanGrad };
     }
     return {
@@ -856,7 +856,7 @@ function buildColorHdrState(exportMode = false) {
         exposureEv,
         claheClip,
       });
-      const scopeData = computeDaVinciScopes(gradedRgba, activeMedia.width, activeMedia.height, 96, 48);
+      const scopeData = computeScopes(gradedRgba, activeMedia.width, activeMedia.height, 96, 48);
       lastScopeMetrics = { clipPct: scopeData.clipPct, meanLuma: scopeData.meanLuma };
       cachedGrade = { key, gradedRgba, scopeData };
     }
@@ -1328,7 +1328,7 @@ async function toggleLiveCamera() {
     cachedGrade.key = "";
     cachedEdge.key = "";
     if (currentMode !== 0 && currentMode !== 3) setMode(3);
-    notice("Live camera active · real-time grading & DaVinci scopes enabled.");
+    notice("Live camera active · real-time grading & scopes enabled.");
   } else {
     camFrame = null;
     cachedGrade.key = "";

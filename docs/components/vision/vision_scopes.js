@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// PostIndustrial Computer Vision & DaVinci Optical Scopes (0px square plates, flat crisp optics)
+// PostIndustrial Computer Vision & Optical Scopes (0px square plates, flat crisp optics)
 
-import { computeDaVinciScopes, evalToneOperator, gradeRgbaFrame } from "./vision_io.js";
+import { computeScopes, evalToneOperator, gradeRgbaFrame } from "./vision_io.js";
 import "../agent-bridge.js";
 
 export const PAL = {
@@ -22,7 +22,7 @@ export const PAL = {
   fault: "#ff8176",
 };
 
-// Calibrated phosphor RGB channels exclusively for DaVinci RGB Parade & Broadcast Vectorscope
+// Calibrated phosphor RGB channels exclusively for the RGB Parade & Broadcast Vectorscope
 const PHOSPHOR = {
   r: [255, 85, 72],
   g: [88, 214, 141],
@@ -35,8 +35,8 @@ const PHOSPHOR = {
 const FONT_MONO = '"JetBrains Mono", ui-monospace, Menlo, monospace';
 const FONT_COND = '"IBM Plex Sans Condensed", "Inter", system-ui, sans-serif';
 
-const TM_NAMES = ["Reinhard", "ReinhardExt", "ACES", "AgX", "Uncharted2"];
-const TM_SHORT = ["REIN", "REIN-X", "ACES", "AgX", "UNCH2"];
+const TM_NAMES = ["Reinhard", "ReinhardExt", "ACES", "AgX", "Hable"];
+const TM_SHORT = ["REIN", "REIN-X", "ACES", "AgX", "HABLE"];
 const MORPH_NAMES = ["ERODE", "DILATE", "OPEN", "CLOSE", "GRAD"];
 const SWATCH_NAMES = ["RED", "GRN", "BLU", "YEL", "CYN", "MAG", "SKN", "WHT"];
 const DEFAULT_SWATCH_RGB = [
@@ -366,8 +366,8 @@ function blitRgba(ctx, cache, key, rgba, srcW, srcH, dstRect, smooth = false) {
   }
 }
 
-// Square Leica Optical Pixel Loupe (0px square frame, flat optics, 4x-8x magnification)
-function drawSquareLeicaLoupe(ctx, plateRect, ptr, srcRgba, dstRgba, imgW, imgH, wipeXPx, opts = {}) {
+// Square Optical Pixel Loupe (0px square frame, flat optics, 4x-8x magnification)
+function drawSquareLoupe(ctx, plateRect, ptr, srcRgba, dstRgba, imgW, imgH, wipeXPx, opts = {}) {
   if (!inRect(ptr, plateRect)) return;
   const zoom = clamp(Number.isFinite(opts.zoom) ? opts.zoom : 6, 4, 8);
   const uImg = clamp((ptr.x - plateRect.x) / plateRect.w, 0, 0.9999) * imgW;
@@ -451,7 +451,7 @@ function drawSquareLeicaLoupe(ctx, plateRect, ptr, srcRgba, dstRgba, imgW, imgH,
     ctx.stroke();
   }
 
-  // Center sampled pixel highlight & Leica reticle
+  // Center sampled pixel highlight & reticle
   const boxX = cx + (pxX - uImg) * cellPx;
   const boxY = cy + (pxY - vImg) * cellPx;
   ctx.strokeStyle = PAL.signal;
@@ -509,7 +509,7 @@ function drawSquareLeicaLoupe(ctx, plateRect, ptr, srcRgba, dstRgba, imgW, imgH,
 }
 
 // ============================================================================
-// 1. AUTHENTIC DAVINCI RESOLVE RGB PARADE (0–100 IRE, CRISP PHOSPHOR)
+// 1. RGB PARADE (0–100 IRE, CRISP PHOSPHOR)
 // ============================================================================
 export function drawRgbParade(ctx, rect, scopeData) {
   const rx = Math.round(rect.x);
@@ -521,10 +521,10 @@ export function drawRgbParade(ctx, rect, scopeData) {
   if (!sd || !sd.paradeR) {
     if (sd && sd.rgba) {
       const p = resolveRgba(sd.rgba, sd.width, sd.height, 3);
-      sd = computeDaVinciScopes(p.rgba, p.width, p.height);
+      sd = computeScopes(p.rgba, p.width, p.height);
     } else {
       const p = makeSyntheticPlate(48, 32, 3);
-      sd = computeDaVinciScopes(p.rgba, p.width, p.height);
+      sd = computeScopes(p.rgba, p.width, p.height);
     }
   }
 
@@ -539,7 +539,7 @@ export function drawRgbParade(ctx, rect, scopeData) {
     ry,
     rw,
     rh,
-    rw < 280 ? "RGB PARADE" : "DAVINCI RGB PARADE · 0–100 IRE",
+    rw < 280 ? "RGB PARADE" : "RGB PARADE · 0–100 IRE",
     `Y ${meanIre.toFixed(0)} IRE · CLIP ${clipPct.toFixed(1)}%`,
     clipPct > 2.5 ? PAL.fault : PAL.secondary
   );
@@ -655,7 +655,7 @@ export function drawRgbParade(ctx, rect, scopeData) {
       ctx.restore();
     }
 
-    // 3) Luminous white-cored mean phosphor filament gliding across the channel (DaVinci optical trace!)
+    // 3) Luminous white-cored mean phosphor filament gliding across the channel
     const tracePts = [];
     for (let col = 0; col < cols; col++) {
       if (!colHas[col]) continue;
@@ -755,10 +755,10 @@ export function drawVectorscope(ctx, rect, scopeData) {
   if (!sd || !sd.vecPoints) {
     if (sd && sd.rgba) {
       const p = resolveRgba(sd.rgba, sd.width, sd.height, 3);
-      sd = computeDaVinciScopes(p.rgba, p.width, p.height);
+      sd = computeScopes(p.rgba, p.width, p.height);
     } else {
       const p = makeSyntheticPlate(48, 32, 3);
-      sd = computeDaVinciScopes(p.rgba, p.width, p.height);
+      sd = computeScopes(p.rgba, p.width, p.height);
     }
   }
 
@@ -1046,7 +1046,7 @@ function drawLumaWaveform(ctx, rect, scopeData, cannyLow, cannyHigh) {
 }
 
 // ============================================================================
-// MODE 0: 01 EDGES & FEATURES (SPLIT-WIPE + LEICA LOUPE + LUMA WAVEFORM)
+// MODE 0: 01 EDGES & FEATURES (SPLIT-WIPE + LOUPE + LUMA WAVEFORM)
 // ============================================================================
 function normalizeKeypoints(state) {
   const raw = state.keypoints || state.kps;
@@ -1200,9 +1200,9 @@ export function drawEdgesStage(ctx, w, h, state = {}) {
     drawTag(ctx, plateRect.x + 140, plateRect.y + plateRect.h - 20, "◇ FAST-9", PAL.info, "rgba(5,6,7,0.88)", PAL.rule, "left");
   }
 
-  // Square Leica Optical Pixel Loupe on hover
+  // Square Optical Pixel Loupe on hover
   if (ptr) {
-    drawSquareLeicaLoupe(ctx, plateRect, ptr, src.rgba, dst.rgba, src.width, src.height, wipeXPx, {
+    drawSquareLoupe(ctx, plateRect, ptr, src.rgba, dst.rgba, src.width, src.height, wipeXPx, {
       zoom: s.loupeZoom || 6,
       rgbMode: false,
     });
@@ -1211,7 +1211,7 @@ export function drawEdgesStage(ctx, w, h, state = {}) {
   // Bottom 34%: Real-Time Luma Waveform Monitor + Hysteresis Band
   const scopeData = (s.scopeData && s.scopeData.lumaWave)
     ? s.scopeData
-    : computeDaVinciScopes(src.rgba, src.width, src.height, 96, 48);
+    : computeScopes(src.rgba, src.width, src.height, 96, 48);
   drawLumaWaveform(ctx, { x: pad, y: botY, w: bodyW, h: botH }, scopeData, cannyLow, cannyHigh);
 
   return { wipeXPx, plateRect };
@@ -1947,7 +1947,7 @@ export function drawRansacStage(ctx, w, h, state = {}) {
 }
 
 // ============================================================================
-// MODE 3: 04 COLOR & HDR — THE CROWN JEWEL DAVINCI DARKROOM
+// MODE 3: 04 COLOR & HDR — DARKROOM
 // ============================================================================
 function resolveSwatches(state, operator, exposureEv) {
   if (Array.isArray(state.swatches) && state.swatches.length >= 8) return state.swatches;
@@ -1987,7 +1987,7 @@ export function drawColorHdrStage(ctx, w, h, state = {}) {
     || gradeRgbaFrame(src.rgba, src.width, src.height, { operator, exposureEv, claheClip });
   const scopeData = (s.scopeData && s.scopeData.paradeR && s.scopeData.vecPoints)
     ? s.scopeData
-    : computeDaVinciScopes(gradedRgba, src.width, src.height, 96, 48);
+    : computeScopes(gradedRgba, src.width, src.height, 96, 48);
 
   const swatches = resolveSwatches(s, operator, exposureEv);
   const ciedeMean = Number.isFinite(s.ciedeMean)
@@ -2000,7 +2000,7 @@ export function drawColorHdrStage(ctx, w, h, state = {}) {
   const hh = drawHeaderBar(
     ctx,
     w,
-    w < 540 ? "04 COLOR & HDR" : "04 COLOR & HDR · DAVINCI GRADING DECK / RGB PARADE / VECTORSCOPE",
+    w < 540 ? "04 COLOR & HDR" : "04 COLOR & HDR · GRADING DECK / RGB PARADE / VECTORSCOPE",
     [
       { text: TM_NAMES[operator].toUpperCase(), color: PAL.signal, border: PAL.signal },
       { text: `${exposureEv >= 0 ? "+" : ""}${exposureEv.toFixed(1)} EV`, color: PAL.ink },
@@ -2067,7 +2067,7 @@ export function drawColorHdrStage(ctx, w, h, state = {}) {
   drawWipeDivider(ctx, plateRect, wipeXPx, "LINEAR SRC", `${TM_SHORT[operator]} ${exposureEv >= 0 ? "+" : ""}${exposureEv.toFixed(1)}EV`);
 
   if (ptr) {
-    drawSquareLeicaLoupe(ctx, plateRect, ptr, src.rgba, gradedRgba, src.width, src.height, wipeXPx, {
+    drawSquareLoupe(ctx, plateRect, ptr, src.rgba, gradedRgba, src.width, src.height, wipeXPx, {
       zoom: s.loupeZoom || 6,
       rgbMode: true,
     });
@@ -2226,7 +2226,7 @@ export function drawColorHdrStage(ctx, w, h, state = {}) {
     }
   }
 
-  // ---- BOTTOM 48%: GENUINE DAVINCI RESOLVE DUAL SCOPE DECK ----
+  // ---- BOTTOM 48%: DUAL SCOPE DECK ----
   const paradeW = compact ? Math.floor((bodyW - gap) * 0.60) : Math.floor((bodyW - gap) * 0.64);
   const vecW = bodyW - gap - paradeW;
 

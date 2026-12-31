@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // PostIndustrial Cinema DI & NLE Scopes — Calm, High-DPR 60 FPS Mastering Renderer
 
-import { PAL, drawRgbParade, drawVectorscope } from "../vision/davinci_scopes.js";
-import { computeDaVinciScopes } from "../vision/vision_io.js";
+import { PAL, drawRgbParade, drawVectorscope } from "../vision/vision_scopes.js";
+import { computeScopes } from "../vision/vision_io.js";
 
-export { PAL, computeDaVinciScopes, drawRgbParade, drawVectorscope };
+export { PAL, computeScopes, drawRgbParade, drawVectorscope };
 
 const FONT_MONO = '"JetBrains Mono", ui-monospace, Menlo, monospace';
 const FONT_COND = '"IBM Plex Sans Condensed", "Inter", system-ui, sans-serif';
@@ -848,7 +848,7 @@ function drawRulerLabels(ctx, x, w, y, labels) {
 }
 
 // ============================================================================
-// 6. CLEAN DAVINCI COLOR WHEEL (MINIMAL, HIGH-PRECISION)
+// 6. CLEAN COLOR WHEEL (MINIMAL, HIGH-PRECISION)
 // ============================================================================
 export function drawColorWheel(ctx, w, h, wheel = { x: 0, y: 0 }) {
   ctx.clearRect(0, 0, w, h);

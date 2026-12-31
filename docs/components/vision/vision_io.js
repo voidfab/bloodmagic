@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// PostIndustrial Vision / CV I/O, Fast 60 FPS HDR Grading & DaVinci Scope Analyzers
+// PostIndustrial Vision / CV I/O, Fast 60 FPS HDR Grading & Scope Analyzers
 
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 const MAX_W = 384;
@@ -27,7 +27,7 @@ for (let i = 0; i < LIN_LUT_SIZE; i++) {
 
 const linToSrgbByte = (l) => LIN_TO_SRGB[clamp((l * (LIN_LUT_SIZE - 1) + 0.5) | 0, 0, LIN_LUT_SIZE - 1)];
 
-// Uncharted 2 (Hable) helper
+// Hable helper
 function hablePartial(x) {
   return ((x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.5) + 0.06)) - 0.004 / 0.06;
 }
@@ -276,7 +276,7 @@ export function gradeRgbaFrame(srcRgba, width, height, opts = {}) {
 
   const byteLen = totalPx * 4;
 
-  // Fast 256-entry LUT path for 1D channel operators (Reinhard, ReinhardExt, ACES, Uncharted2)
+  // Fast 256-entry LUT path for 1D channel operators (Reinhard, ReinhardExt, ACES, Hable)
   if (operator !== 3) {
     const lut = CHANNEL_LUT;
     for (let i = 0; i < 256; i++) {
@@ -344,7 +344,7 @@ export function gradeRgbaFrame(srcRgba, width, height, opts = {}) {
   return out;
 }
 
-export function computeDaVinciScopes(rgba, width, height, cols = 96, bins = 96) {
+export function computeScopes(rgba, width, height, cols = 96, bins = 96) {
   const c = Math.max(8, cols | 0);
   const b = Math.max(8, bins | 0);
   const gridLen = c * b;
