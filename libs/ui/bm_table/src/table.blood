@@ -606,6 +606,10 @@ pub struct SelectionState {
     pub extra_incl_len: u64
     pub extra_excl: buf<u64>
     pub extra_excl_len: u64
+    // After a new order the selected rows may lie anywhere. Then `marks` alone says which, one byte for each place.
+    scattered: bool
+    marks: buf<u8>
+    marks_len: u64
 }
 
 pub fn SelectionState.new() -> SelectionState {
@@ -619,6 +623,9 @@ pub fn SelectionState.new() -> SelectionState {
         extra_incl_len: 0u64,
         extra_excl: std.buf.filled<u64>(MAX_EXTRA_SEL, 0u64),
         extra_excl_len: 0u64,
+        scattered: false,
+        marks: std.buf.filled<u8>(VIRTUAL_ROW_COUNT, 0u8),
+        marks_len: 0u64,
     }
 }
 
@@ -641,6 +648,7 @@ priv fn buf_remove(mut b: buf<u64>, len: u64, val: u64) -> u64 {
 
 pub fn SelectionState.clear(mut me: SelectionState) {
     me.has_range = false
+    me.scattered = false
     me.extra_incl_len = 0u64
     me.extra_excl_len = 0u64
 }
@@ -651,6 +659,7 @@ pub fn SelectionState.select_single(mut me: SelectionState, row: u64) {
     me.range_lo = row
     me.range_hi = row
     me.has_range = true
+    me.scattered = false
     me.extra_incl_len = 0u64
     me.extra_excl_len = 0u64
 }
@@ -665,11 +674,19 @@ pub fn SelectionState.select_range_to(mut me: SelectionState, row: u64) {
         me.range_hi = me.anchor_row
     }
     me.has_range = true
+    me.scattered = false
     me.extra_excl_len = 0u64
 }
 
 pub fn SelectionState.toggle_row(mut me: SelectionState, row: u64) {
     me.active_row = row
+    if me.scattered {
+        if row >= me.marks.len() { return }
+        let was = me.marks.get(row) != 0u8
+        me.marks.set(row, if was { 0u8 } else { 1u8 })
+        me.marks_len = if was { me.marks_len - 1u64 } else { me.marks_len + 1u64 }
+        return
+    }
     let in_range = me.has_range && row >= me.range_lo && row <= me.range_hi
     if in_range {
         if buf_contains(me.extra_excl, me.extra_excl_len, row) {
@@ -690,6 +707,7 @@ pub fn SelectionState.toggle_row(mut me: SelectionState, row: u64) {
 
 @budget(max_heap_allocs: 0)
 pub fn SelectionState.is_selected(me: SelectionState, row: u64) -> bool {
+    if me.scattered { return row < me.marks.len() && me.marks.get(row) != 0u8 }
     if me.has_range && row >= me.range_lo && row <= me.range_hi {
         return !buf_contains(me.extra_excl, me.extra_excl_len, row)
     }
@@ -699,6 +717,7 @@ pub fn SelectionState.is_selected(me: SelectionState, row: u64) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn SelectionState.selected_count(me: SelectionState, total_rows: u64) -> u64 {
     if total_rows == 0u64 { return 0u64 }
+    if me.scattered { return me.marks_len }
     let cnt: u64 = 0u64
     if me.has_range && me.range_lo < total_rows {
         let hi = if me.range_hi >= total_rows { total_rows - 1u64 } else { me.range_hi }
@@ -886,6 +905,8 @@ pub struct DataTable {
     pub hover_vis_row: i32
     // Scratch buffer for zero-alloc matching
     priv match_scratch: buf<u8>
+    // The selected rows by their own numbers, only while the order changes
+    kept_rows: buf<u8>
 }
 
 pub fn default_columns() -> buf<ColDef> {
@@ -927,6 +948,7 @@ pub fn DataTable.new() -> DataTable {
         hover_divider_col: -1,
         hover_vis_row: -1,
         match_scratch: std.buf.filled<u8>(32u64, 0u8),
+        kept_rows: std.buf.filled<u8>(VIRTUAL_ROW_COUNT, 0u8),
     }
     t.rebuild_tree_visible()
     t
@@ -1058,24 +1080,30 @@ pub fn DataTable.set_filter_query(mut me: DataTable, query: str) {
 pub fn DataTable.push_filter_char(mut me: DataTable, ch: u8) {
     if me.query_len >= MAX_QUERY_LEN { return }
     if ch < 32u8 || ch > 126u8 { return }
+    let kept = me.keep_selection()
     me.query_buf.set(me.query_len, ch)
     me.query_len += 1u64
     me.rebuild_filter_index()
+    me.put_selection(kept)
     me.scroll.pos_y = 0.0
     me.scroll.target_y = 0.0
 }
 
 pub fn DataTable.pop_filter_char(mut me: DataTable) {
     if me.query_len == 0u64 { return }
+    let kept = me.keep_selection()
     me.query_len -= 1u64
     me.rebuild_filter_index()
+    me.put_selection(kept)
     me.scroll.pos_y = 0.0
     me.scroll.target_y = 0.0
 }
 
 pub fn DataTable.set_severity_filter(mut me: DataTable, sev: SeverityFilter) {
+    let kept = me.keep_selection()
     me.severity_filter = sev
     me.rebuild_filter_index()
+    me.put_selection(kept)
     me.scroll.pos_y = 0.0
     me.scroll.target_y = 0.0
 }
@@ -1169,8 +1197,10 @@ pub fn DataTable.toggle_tree_row(mut me: DataTable, vis_row: u64) -> bool {
         expanded: !row.expanded,
         spark_seed: row.spark_seed,
     }
+    let kept = me.keep_selection()
     me.tree_rows.set(idx, next_row)
     me.rebuild_tree_visible()
+    me.put_selection(kept, .Some(vis_row))
     true
 }
 
@@ -1192,8 +1222,18 @@ pub fn DataTable.set_tree_node_expanded(mut me: DataTable, node_idx: u64, expand
         expanded,
         spark_seed: row.spark_seed,
     }
+    // Out of tree mode the selection belongs to the flat table, whose order stays.
+    if me.mode != .TreeHierarchy {
+        me.tree_rows.set(node_idx, next_row)
+        me.rebuild_tree_visible()
+        return
+    }
+    let kept = me.keep_selection()
     me.tree_rows.set(node_idx, next_row)
     me.rebuild_tree_visible()
+    let at: Option<u64> = .None
+    for i in 0u64..me.tree_vis_count { if me.tree_vis.get(i).to_u64() == node_idx { at = .Some(i) } }
+    me.put_selection(kept, at)
 }
 
 /// Evaluates the materialized `FleetRowData` at visible row index `vis_row` in O(1), zero allocs!
@@ -1237,10 +1277,11 @@ pub fn DataTable.row_at(me: DataTable, vis_row: u64) -> FleetRowData {
     }
 }
 
-/// Toggles sorting on column `col_idx` (Asc -> Desc -> None); supports secondary sort retention.
+/// Toggles sorting on column `col_idx` (Asc -> Desc -> None); supports secondary sort retention. The selection stays with its rows.
 pub fn DataTable.toggle_sort_column(mut me: DataTable, col_idx: u64) {
     if col_idx >= me.cols.len() { return }
     if !me.cols.get(col_idx).sortable { return }
+    let kept = me.keep_selection()
     if me.sort.dir != .None && me.sort.col_idx == col_idx {
         me.sort.dir = me.sort.dir.toggle()
     } else {
@@ -1252,14 +1293,17 @@ pub fn DataTable.toggle_sort_column(mut me: DataTable, col_idx: u64) {
         me.sort.dir = .Asc
     }
     me.rebuild_filter_index()
+    me.put_selection(kept)
 }
 
 pub fn DataTable.set_sort(mut me: DataTable, col_idx: u64, dir: SortDir) {
     if col_idx >= me.cols.len() { return }
     if !me.cols.get(col_idx).sortable && dir != .None { return }
+    let kept = me.keep_selection()
     me.sort.col_idx = col_idx
     me.sort.dir = dir
     me.rebuild_filter_index()
+    me.put_selection(kept)
 }
 
 pub fn DataTable.cycle_sort_preset(mut me: DataTable) {
