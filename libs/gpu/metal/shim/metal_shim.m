@@ -2967,11 +2967,11 @@ int32_t bm_device_new_render_pipeline_ex(
         return BM_ERR_INVALID;
     }
     *out_pipeline = 0;
-    if (color_formats == NULL || color_count == 0 || color_count > 4) {
-        bm_set_error("render pipeline requires 1..=4 color attachments");
+    if ((color_count == 0 && depth_format == 0) || color_count > 4 || (color_count > 0 && color_formats == NULL)) {
+        bm_set_error("render pipeline requires 1..=4 color attachments (or depth-only)");
         return BM_ERR_RANGE;
     }
-    if (blend_modes == NULL || blend_count != color_count) {
+    if (blend_count != color_count || (blend_count > 0 && blend_modes == NULL)) {
         bm_set_error("blend_modes count must match color_formats count");
         return BM_ERR_RANGE;
     }
@@ -3139,8 +3139,8 @@ int32_t bm_cb_new_render_encoder(
         return BM_ERR_INVALID;
     }
     *out_encoder = 0;
-    if (color_attachments == NULL || color_words == 0 || (color_words % 8) != 0) {
-        bm_set_error("color_attachments requires 1..=4 records of 8 u64 words");
+    if ((color_words == 0 && depth_texture == 0) || (color_words % 8) != 0 || (color_words > 0 && color_attachments == NULL)) {
+        bm_set_error("color_attachments requires 1..=4 records of 8 u64 words (or depth-only)");
         return BM_ERR_RANGE;
     }
     size_t color_count = color_words / 8;
