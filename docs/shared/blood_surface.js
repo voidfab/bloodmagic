@@ -1020,13 +1020,6 @@ async function run() {
     return !!api.takes(id, (e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height,
       e.deltaX ?? 0, e.deltaY ?? 0, e.type === "wheel");
   };
-  // `x` and `y` in canvas pixels. The question of an agent sends its presses here, too.
-  function contact(phase, e, x, y) {
-    (api.contact ?? api.pointer)(id, phase, x, y, e.shiftKey || (e.button === 1 && canvas.hasAttribute("data-middle-pan")), e.pointerId, e.pointerType === "touch");
-    if (phase === 1) sound();
-    if (phase === 2) { focus(); actions(); }
-    speaker?.relay();
-  }
   ["pointermove", "pointerdown", "pointerup", "pointercancel", "pointerleave"].forEach((event, phase) => {
     canvas.addEventListener(event, e => {
       if (!e.isPrimary && !api.contact) return;
@@ -1035,7 +1028,11 @@ async function run() {
         if (touched) { e.preventDefault(); canvas.setPointerCapture(e.pointerId); }
       }
       const rect = canvas.getBoundingClientRect();
-      contact(phase, e, (e.clientX - rect.left) * canvas.width / rect.width, (e.clientY - rect.top) * canvas.height / rect.height);
+      (api.contact ?? api.pointer)(id, phase, (e.clientX - rect.left) * canvas.width / rect.width,
+        (e.clientY - rect.top) * canvas.height / rect.height, e.shiftKey || (e.button === 1 && canvas.hasAttribute("data-middle-pan")), e.pointerId, e.pointerType === "touch");
+      if (event === "pointerdown") sound();
+      if (event === "pointerup") { focus(); actions(); }
+      speaker?.relay();
     });
   });
   if (api.takes) {
@@ -1265,12 +1262,12 @@ async function run() {
       }
     }
     stage?.frame();
-    agents?.turn(changed);
+    agents?.turn();
     requestAnimationFrame(paint);
   }
   // Optional: agents read and work the controls of the page. See blood_agent.js.
   const agents = api.agent && (await import("./blood_agent.js")).openAgent({
-    api, id, canvas, contact, reduced: () => reduceFromLink || reduced.matches, after: actions
+    api, id, canvas, reduced: () => reduceFromLink || reduced.matches, after: actions
   });
   paint(performance.now());
   if (deferred.size) addEventListener("pageshow", () => syncFiles());

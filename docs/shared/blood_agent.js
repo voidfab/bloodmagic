@@ -40,54 +40,71 @@ async function openReader() {
     run([encoder.encode(text), record], (...a) => api.ask(id, what, number, ...a), (...a) => api.ask(id, 0, 0, 0, 0, 0, 0, ...a));
 }
 
-// A question that nobody sees is no question. While one waits and its panel is not in view, this bar at the
-// lower edge of the window shows the panel's own pixels and hands every press on to it.
-function openPin(canvas, contact, reduced) {
+// The strip at the edge of the window: one line while an agent works out of view, a question, or the list of what
+// was done. Blood decides which of them, where, and draws it. Here it is only shown, and touches are handed on.
+function openStrip(canvas, ask, reduced) {
   const bar = document.createElement("div"), room = document.createElement("div"), copy = document.createElement("canvas");
   bar.setAttribute("aria-hidden", "true");
-  bar.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:5;padding:9px 0 calc(9px + env(safe-area-inset-bottom));border-top:1px solid #59636a;visibility:hidden;transform:translateY(100%)";
+  bar.dataset.strip = "";
   copy.style.cssText = "display:block;position:relative;width:auto;height:auto;touch-action:none";
   bar.append(copy);
-  // The room lies behind the page, so its end can still be scrolled out from behind the bar.
+  // The room lies behind the page, so its end can still be scrolled out from behind the strip.
   document.body.append(room, bar);
-  let at, up = false;
+  const view = new Float64Array(8);
+  let up = false, above;
+  function look(pointer) {
+    const r = canvas.getBoundingClientRect(), k = canvas.width / r.width;
+    view.set([-r.top * k, (innerHeight - r.top) * k, document.hasFocus() ? 1 : 0, ...(pointer ?? [-1, 0, 0, 0, 0])]);
+    const at = ask(6, new Uint8Array(view.buffer)), out = at.length === 40;
+    const [x, w, h, over, fresh] = out ? new Float64Array(at.buffer) : [];
+    if (out) {
+      if (fresh || !up) {
+        if (copy.width !== w || copy.height !== h) { copy.width = w; copy.height = h; }
+        const px = ask(7, NONE);
+        copy.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(px.buffer, px.byteOffset, px.length), w, h), 0, 0);
+      }
+      copy.style.width = w / k + "px";
+      copy.style.height = h / k + "px";
+      copy.style.left = r.left + x / k + "px";
+      const high = `calc(${h / k + 1}px + env(safe-area-inset-${over ? "top" : "bottom"}))`;
+      if (!up || !!over !== above) {
+        above = !!over;
+        bar.style.cssText = `position:fixed;left:0;right:0;${above ? "top" : "bottom"}:0;z-index:5;overflow:hidden;border-${above ? "bottom" : "top"}:1px solid #59636a;visibility:visible;` +
+          `background:${getComputedStyle(document.documentElement).backgroundColor};height:${high};transform:translateY(${above ? -100 : 100}%)` + (above ? ";padding-top:env(safe-area-inset-top)" : "");
+        bar.getBoundingClientRect();
+        bar.style.transition = reduced() ? "none" : "transform .18s ease-out, height .18s ease-out";
+        bar.style.transform = "none";
+        up = true;
+      }
+      if (bar.style.height !== high) bar.style.height = high;
+      const need = above ? "" : h / k + 1 + "px";
+      if (room.style.height !== need) room.style.height = need;
+    } else if (up) {
+      up = false;
+      bar.style.transition = reduced() ? "none" : "transform .14s ease-in, visibility 0s .14s";
+      bar.style.visibility = "hidden";
+      bar.style.transform = `translateY(${above ? -100 : 100}%)`;
+      room.style.height = "";
+    }
+  }
   ["pointermove", "pointerdown", "pointerup", "pointercancel", "pointerleave"].forEach((event, phase) => copy.addEventListener(event, e => {
-    if (!at || !e.isPrimary) return;
+    if (!up || !e.isPrimary) return;
+    // The keyboard stays where it is in the page.
     if (phase === 1) { e.preventDefault(); copy.setPointerCapture(e.pointerId); }
     const r = copy.getBoundingClientRect(), k = copy.width / r.width;
-    contact(phase, e, at[0] + (e.clientX - r.left) * k, at[1] + (e.clientY - r.top) * k);
+    look([phase, (e.clientX - r.left) * k, (e.clientY - r.top) * k, e.pointerId >>> 0, e.pointerType === "touch" ? 1 : 0]);
+    if (phase === 1 || phase === 2) ask.after();
   }));
-  // Called in every frame while a question is there, with the place of the panel in canvas pixels, and once without it.
-  return (place, changed) => {
-    const r = canvas.getBoundingClientRect(), k = canvas.width / r.width;
-    const out = !!place && (r.top + place[1] / k < 0 || r.top + (place[1] + place[3]) / k > innerHeight + 1);
-    if (out !== up) {
-      up = out;
-      bar.style.background = getComputedStyle(document.documentElement).backgroundColor;
-      bar.style.transition = reduced() ? "none" : up ? "transform .18s ease-out" : "transform .14s ease-in, visibility 0s .14s";
-      bar.style.visibility = up ? "visible" : "hidden";
-      bar.style.transform = up ? "none" : "translateY(100%)";
-      if (!up) room.style.height = "";
-      changed = true;
-    }
-    if (!up || (!changed && at)) { if (!place) at = undefined; return; }
-    at = place;
-    const [x, y, w, h] = place.map(Math.round);
-    if (copy.width !== w || copy.height !== h) { copy.width = w; copy.height = h; }
-    copy.style.width = w / k + "px";
-    copy.style.height = h / k + "px";
-    copy.style.left = r.left + x / k + "px";
-    copy.getContext("2d").drawImage(canvas, x, y, w, h, 0, 0, w, h);
-    room.style.height = bar.offsetHeight + "px";
-  };
+  copy.addEventListener("mousedown", e => e.preventDefault());
+  return look;
 }
 
-export function openAgent({ api, id, canvas, contact, reduced, after }) {
+export function openAgent({ api, id, canvas, reduced, after }) {
   let page, reader, loading, clock, looked = 0, closed = false;
   // Who waits for an act, and the acts that have not ended. A person sees the end also if no agent waits for it.
   const waits = new Set(), running = new Set();
   // The numbers are those of bm_surface.Host.agent and bm_agent_control.Reader.ask.
-  const [RECORD, ROWS, WORK, MARK, PAUSE, PIN] = [1, 2, 3, 4, 5, 6];
+  const [RECORD, ROWS, WORK, MARK, PAUSE] = [1, 2, 3, 4, 5];
   const [READ, LIST, TELL, LINE, OUTCOME, STANDS, SHOW, WORKED, HISTORY] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
   function tell(what, number = 0, data = NONE) {
     if (closed) throw new Error("The page is closed");
@@ -97,7 +114,8 @@ export function openAgent({ api, id, canvas, contact, reduced, after }) {
     return what <= ROWS ? said : n;
   }
   const ask = (what, number, text) => decoder.decode(reader(what, number, text, tell(RECORD)));
-  const show = () => { tell(MARK, 0, reader(SHOW)); after(); };
+  // In a hidden tab the page takes one step, so that a question can be heard there.
+  const show = () => { tell(MARK, 0, reader(SHOW)); catchUp(); after(); };
   // A hidden tab draws no frames, so the page stands still until it is told the time.
   const catchUp = () => { if (document.hidden) api.agent_step(id, performance.now() / 1000, reduced(), Date.now()); };
 
@@ -165,19 +183,13 @@ export function openAgent({ api, id, canvas, contact, reduced, after }) {
   const bridge = () => Promise.all([import("../components/agent-bridge.js"), ready()]).then(([m]) => m.agentBridge);
   globalThis.bmAgent = bridge;
   if (/[?&]bm_(tv|agent_ws)=/.test(location.search)) bridge();
-  let pin, place;
-  // A page that has a panel for agents tells where it is, as long as a question stands in it.
-  function look(changed) {
-    if (changed || !pin) {
-      const said = page([NONE], (...a) => api.agent(id, PIN, 0, ...a), () => 0);
-      place = said.length === 32 ? [...new Float64Array(said.buffer)] : undefined;
-    }
-    if (place || pin) (pin ??= openPin(canvas, contact, reduced))(place, changed);
-  }
+  let strip;
+  const part = (what, data) => page([data], (...a) => api.agent(id, what, 0, ...a), (...a) => api.agent(id, what, 0, 0, 0, ...a));
+  part.after = after;
   return {
-    turn(changed) {
+    turn() {
       if (waits.size || running.size) turn();
-      if (page && (changed || place)) look(changed);
+      if (page) (strip ??= openStrip(canvas, part, reduced))();
     },
     // Only the page calls this, for a person. It is not part of what agents get.
     pause: on => { tell(PAUSE, on ? 1 : 0); },
