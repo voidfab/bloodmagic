@@ -87,7 +87,7 @@ function createStage(sheet, api, id, bytes, send) {
   const UNAVAILABLE = 0, READY = 1, LOST = 2, BUILT = 3, ERROR = 4, SHOWN = 5, HIDDEN = 6;
   const context = sheet.getContext("webgpu"), sources = new Map(), decoder = new TextDecoder();
   let timing = false;
-  let device, kept = new Map(), plan, busy = true, reading = false, closed = false, serial = 0, placed;
+  let device, kept = new Map(), plan, busy = true, reading = 0, closed = false, serial = 0, placed;
   const tell = (kind, text = "") => (kind === ERROR && console.error(`GPU stage: ${text}`), send(encoder.encode(text), (p, n) => api.gpu_event(id, kind, p, n)));
   const take = (size, fill) => size && send(new Uint8Array(size), (p, n) =>
     JSON.parse(decoder.decode(bytes(p, fill(id, p, n)))));
@@ -122,12 +122,14 @@ function createStage(sheet, api, id, bytes, send) {
     if (closed) return opened?.destroy();
     if (!opened) throw new Error("");
     device = opened;
-    device.addEventListener("uncapturederror", e => tell(ERROR, e.error.message));
+    device.addEventListener("uncapturederror", e => { if (device === opened) tell(ERROR, e.error.message); });
     device.lost.then(info => {
       if (closed || device !== opened) return;
       device = plan = undefined;
       kept = new Map();
       busy = true;
+      timing = false;
+      reading++;
       sheet.style.cssText = "visibility:hidden";
       placed = undefined;
       if (tell(LOST, info.message)) start(5);
@@ -202,13 +204,14 @@ function createStage(sheet, api, id, bytes, send) {
     tell(failure ? ERROR : BUILT, failure?.message);
   }
 
-  async function copy([call, w, h]) {
+  async function copy([call, w, h], owner, ticket) {
     const row = Math.ceil(w / 64) * 256;
-    const buffer = device.createBuffer({ size: row * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-    const commands = device.createCommandEncoder();
+    const buffer = owner.createBuffer({ size: row * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const commands = owner.createCommandEncoder();
     commands.copyTextureToBuffer({ texture: made(plan.results, call) }, { buffer, bytesPerRow: row }, [w, h]);
-    device.queue.submit([commands.finish()]);
+    owner.queue.submit([commands.finish()]);
     await buffer.mapAsync(GPUMapMode.READ);
+    if (closed || device !== owner || ticket !== reading) { buffer.destroy(); return; }
     const from = new Uint8Array(buffer.getMappedRange()), pixels = new Uint8Array(w * h * 4);
     for (let y = 0; y < h; y++) pixels.set(from.subarray(y * row, y * row + w * 4), y * w * 4);
     buffer.destroy();
@@ -242,13 +245,19 @@ function createStage(sheet, api, id, bytes, send) {
       const from = performance.now(), queue = device.queue;
       queue.submit([encode(now.run.map(i => made(plan.linked, i)))]);
       if (api.gpu_time && !timing) {
+        const owner = device;
         timing = true;
-        queue.onSubmittedWorkDone().then(() => { if (!closed) api.gpu_time(id, performance.now() - from); }).catch(() => {}).finally(() => { timing = false; });
+        queue.onSubmittedWorkDone().catch(() => {}).finally(() => {
+          if (device === owner) {
+            timing = false;
+            if (!closed) api.gpu_time(id, performance.now() - from);
+          }
+        });
       }
     }
-    if (now.read && !reading) {
-      reading = true;
-      copy(now.read).catch(e => tell(ERROR, e.message)).finally(() => { reading = false; });
+    if (now.read) {
+      const owner = device, ticket = ++reading;
+      copy(now.read, owner, ticket).catch(e => { if (!closed && device === owner && ticket === reading) tell(ERROR, e.message); });
     }
   }
   new IntersectionObserver(seen => tell(seen.at(-1).isIntersecting ? SHOWN : HIDDEN)).observe(sheet.parentElement);

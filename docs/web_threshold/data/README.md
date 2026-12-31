@@ -84,3 +84,43 @@ Regenerate the plan from the checked-in survey at the repository root.
 blood run bm_threshold_data.main -- --observatory > rim.blueprint.json
 cmp rim.blueprint.json docs/web_threshold/data/rim.blueprint.json
 ```
+
+## Monitor Ridge
+
+[Ridgeline](../?site=crater&view=hike) loads five additional files when the trail opens. The [Forest Service trail sample](../../web_project_studio/data/README.md) is shared with Trail Survey. The selected line, Monitor Ridge (Climbing Route), has 164 vertices and Forest Service identifier 14390076. Distance is measured along that section alone. The heights come from the surface model. The trace can run across obstacles that a bare-earth grid cannot describe.
+
+### Ground
+
+Download the [USGS 3DEP tile 10 x56 y512](https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/WA_FEMAHQ_2018_D18/TIFF/USGS_1M_10_x56y512_WA_FEMAHQ_2018_D18.tif) from the Washington FEMA HQ 2018 project. The tile has the same coordinate reference and height datum as the rim survey above. Two additional [USGS 3DEP exports](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer) extend the view to the surrounding Cascades. Save the [25 m foothills grid](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=546400,5098400,578400,5130400&bboxSR=6339&imageSR=6339&size=1280,1280&renderingRule=%7B%22rasterFunction%22%3A%22None%22%7D&pixelType=F32&format=tiff&compression=LZ77&interpolation=RSP_BilinearInterpolation&adjustAspectRatio=false&f=image) as `foothills.tif` and the [125 m regional grid](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=450400,5002400,674400,5226400&bboxSR=6339&imageSR=6339&size=1792,1792&renderingRule=%7B%22rasterFunction%22%3A%22None%22%7D&pixelType=F32&format=tiff&compression=LZ77&interpolation=RSP_BilinearInterpolation&adjustAspectRatio=false&f=image) as `cascades.tif`. Both use EPSG 6339 and bilinear interpolation. These are live requests. The extracts used here date to 30 December 2026.
+
+Run the conversion from the repository root with Blood.
+
+```sh
+blood run bm_threshold_data.main -- --ridge-dem USGS_1M_10_x56y512_WA_FEMAHQ_2018_D18.tif foothills.tif cascades.tif > ridge.bin
+cmp ridge.bin docs/web_threshold/data/ridge.bin
+```
+
+The converter checks the tile dimensions, pixel spacing, origin, units and coverage. [ridge.bin](ridge.bin) holds four nested grids of ground heights. Coordinates below are the centres of the first pixels in grid metres. Columns run east and rows run south.
+
+| Grid | Columns × rows | First easting | First northing | Spacing | Height increment |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Cascades | 1,792 × 1,792 | 450462.5 | 5226337.5 | 125 m | 1 m |
+| Foothills | 1,280 × 1,280 | 546412.5 | 5130387.5 | 25 m | 0.25 m |
+| Mountain | 1,536 × 1,536 | 560002.5 | 5118877.5 | 5 m | 0.1 m |
+| Route | 1,024 × 3,584 | 561856.5 | 5115999.5 | 1 m | 0.025 m |
+
+The mountain grid retains every fifth sample on both axes. The inner grid retains each sample and stores the height relative to 1,000 m. The two wider grids extend the skyline only. The viewer lowers distant terrain relative to the tangent plane using a spherical Earth with a 6,371 km radius. The trail profile and labels keep the original heights. All four grids use second differences, split byte planes and gzip. The height increments describe storage precision. They do not establish vertical accuracy. The scene uses a local horizontal origin at (562400, 5114400) to keep small offsets precise. The 111,554 laser returns come from the same LAS extract as Sightline. No additional points are generated for the rest of the mountain.
+
+### Aerial imagery
+
+The [National Map USDA NAIP service](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer) supplied these JPEG exports on 30 December 2026. Each request specifies EPSG 32610 for the extent and the image with bilinear interpolation. The links repeat the export parameters against a live mosaic. Content may change as the service updates.
+
+| File | Output dimensions | Grid spacing | Export |
+| --- | --- | ---: | --- |
+| [mountain.jpg](mountain.jpg) | 1,922 × 1,922 | 4 m | [Regional extent](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage?bbox=559996,5111196,567684,5118884&bboxSR=32610&imageSR=32610&size=1922,1922&format=jpg&compressionQuality=86&interpolation=RSP_BilinearInterpolation&adjustAspectRatio=false&f=image) |
+| [lower.jpg](lower.jpg) | 2,048 × 2,000 | 1 m | [South](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage?bbox=561300,5112200,563348,5114200&bboxSR=32610&imageSR=32610&size=2048,2000&format=jpg&compressionQuality=90&interpolation=RSP_BilinearInterpolation&adjustAspectRatio=false&f=image) |
+| [upper.jpg](upper.jpg) | 2,048 × 2,000 | 1 m | [North](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage?bbox=561300,5114200,563348,5116200&bboxSR=32610&imageSR=32610&size=2048,2000&format=jpg&compressionQuality=90&interpolation=RSP_BilinearInterpolation&adjustAspectRatio=false&f=image) |
+
+The **Summits** layer uses USGS reference locations for [Mount Adams](https://www.usgs.gov/volcanoes/mount-adams) (46.206°, −121.490°), [Mount Hood](https://www.usgs.gov/volcanoes/mount-hood) (45.374°, −121.695°) and [Mount Rainier](https://www.usgs.gov/volcanoes/mount-rainier) (46.853°, −121.760°). The renderer locates the highest regional terrain sample within five grid cells in each direction from a reference location. It accounts for approximate Earth curvature using a radius of 6,371 km. Distances, bearings and visibility are estimates from the model. The lighting is simulated.
+
+The north and south exports meet at northing 5114200 m. The viewer registers the imagery to the elevation grid and simulates atmospheric perspective and light. The photographs show the land from above. The eye-level views are virtual and may mix acquisition dates. This study cannot establish present conditions, hazards or permission to travel.
