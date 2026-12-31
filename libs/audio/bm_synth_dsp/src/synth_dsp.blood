@@ -184,6 +184,8 @@ priv fn square_polyblep_at(phase: f32, dt: f32, pw: f32) -> f32 {
 
 priv const SUPERSAW_DETUNE: [f32; 4] = [-0.018f32, -0.007f32, 0.007f32, 0.018f32]
 priv const SUPERSAW_PAN: [f32; 4] = [-0.75f32, -0.32f32, 0.32f32, 0.75f32]
+priv const SUPERSAW_GL: [f32; 4] = [0.9354143738746643f32, 0.8124037981033325f32, 0.5830951929092407f32, 0.3535533845424652f32]
+priv const SUPERSAW_GR: [f32; 4] = [0.3535533845424652f32, 0.5830951929092407f32, 0.8124037981033325f32, 0.9354143738746643f32]
 
 @derive(Copy)
 pub struct Oscillator {
@@ -271,11 +273,8 @@ pub fn Oscillator.next_stereo(mut osc: Oscillator, freq_hz: f32, sample_rate: f3
         let kdt = clamp_f32(dt * d_mult, 0.0f32, 0.45f32)
         let sp = wrap_phase01(osc.sub_phases[k])
         let s = saw_polyblep_at(sp, kdt) * 0.30f32
-        let pan = SUPERSAW_PAN[k]
-        let gl = std.f32.sqrt(0.5f32 * (1.0f32 - pan))
-        let gr = std.f32.sqrt(0.5f32 * (1.0f32 + pan))
-        l = l + s * gl
-        r = r + s * gr
+        l = l + s * SUPERSAW_GL[k]
+        r = r + s * SUPERSAW_GR[k]
         osc.sub_phases[k] = wrap_phase01(sp + kdt)
     }
     osc.phase = wrap_phase01(p + dt)
@@ -487,9 +486,11 @@ pub fn soft_clip_tanh(x: f32) -> f32 {
 }
 
 pub fn SoftLimiter.process_sample(lim: SoftLimiter, x: f32) -> f32 {
+    let fx = finite_or(x, 0.0f32)
+    if fx == 0.0f32 { return 0.0f32 }
     let drive = clamp_f32(lim.drive, 0.1f32, 16.0f32)
     let ceil_v = clamp_f32(lim.ceiling, 0.05f32, 1.0f32)
-    soft_clip_tanh(finite_or(x, 0.0f32) * drive) * ceil_v
+    soft_clip_tanh(fx * drive) * ceil_v
 }
 
 pub fn SoftLimiter.process_stereo(lim: SoftLimiter, s: StereoSample) -> StereoSample {
@@ -781,6 +782,17 @@ pub struct PolySynth {
     amp_coeff: f32
     delay: PingPongDelay
     reverb: FdnReverb4
+    active_count: u64
+    delay_touched: bool
+    reverb_touched: bool
+    pan_l: Vec<f32>
+    pan_r: Vec<f32>
+    svf_fc: Vec<f32>
+    svf_res: f32
+    svf_k: f32
+    svf_a1: Vec<f32>
+    svf_a2: Vec<f32>
+    svf_a3: Vec<f32>
 }
 
 pub fn PolySynth.new(voice_count: u64, sample_rate: f32, patch: SynthPatch) -> PolySynth {
@@ -788,12 +800,26 @@ pub fn PolySynth.new(voice_count: u64, sample_rate: f32, patch: SynthPatch) -> P
     let sr = sanitize_sample_rate(sample_rate)
     let voices = SynthVoice.SoA.with_capacity(vc)
     let sub_phases = Vec.with_capacity(vc * 4u64)
+    let pan_l = Vec.with_capacity(vc)
+    let pan_r = Vec.with_capacity(vc)
+    let svf_fc = Vec.with_capacity(vc)
+    let svf_a1 = Vec.with_capacity(vc)
+    let svf_a2 = Vec.with_capacity(vc)
+    let svf_a3 = Vec.with_capacity(vc)
+    let c0 = std.f32.cos(PI_F32 * 0.25f32)
+    let s0 = std.f32.sin(PI_F32 * 0.25f32)
     for _ in 0u64..vc {
         voices.push(SynthVoice.idle())
         sub_phases.push(0.13f32)
         sub_phases.push(0.37f32)
         sub_phases.push(0.61f32)
         sub_phases.push(0.83f32)
+        pan_l.push(c0)
+        pan_r.push(s0)
+        svf_fc.push(-1.0f32)
+        svf_a1.push(0.0f32)
+        svf_a2.push(0.0f32)
+        svf_a3.push(0.0f32)
     }
     let delay = PingPongDelay.new(1000.0f32, patch.delay_ms, patch.delay_feedback, patch.delay_mix, sr)
     let reverb = FdnReverb4.new(sr, patch.reverb_feedback, patch.reverb_damping, patch.reverb_mix)
@@ -808,6 +834,121 @@ pub fn PolySynth.new(voice_count: u64, sample_rate: f32, patch: SynthPatch) -> P
         amp_coeff: smooth_coeff(1.5f32, sr)
         delay: delay
         reverb: reverb
+        active_count: 0u64
+        delay_touched: false
+        reverb_touched: false
+        pan_l: pan_l
+        pan_r: pan_r
+        svf_fc: svf_fc
+        svf_res: -1.0f32
+        svf_k: 2.0f32
+        svf_a1: svf_a1
+        svf_a2: svf_a2
+        svf_a3: svf_a3
+    }
+}
+
+/// Incrementally reset all voices and touched delay/reverb lines, clearing at most `budget` buffer cells per call.
+/// Returns `(next_cursor, cells_cleared, done)`.
+pub fn PolySynth.reset_step(mut synth: PolySynth, cursor: u64, budget: u64) -> (u64, u64, bool) {
+    let dl_len = if synth.delay_touched { synth.delay.buf_l.len() } else { 0u64 }
+    let r0 = if synth.reverb_touched { synth.reverb.d0.len() } else { 0u64 }
+    let r1 = if synth.reverb_touched { synth.reverb.d1.len() } else { 0u64 }
+    let r2 = if synth.reverb_touched { synth.reverb.d2.len() } else { 0u64 }
+    let r3 = if synth.reverb_touched { synth.reverb.d3.len() } else { 0u64 }
+    let total = dl_len + r0 + r1 + r2 + r3
+    let cur = cursor
+    let cleared = 0u64
+    let step = if budget == 0u64 { 1u64 } else { budget }
+    while cur < total && cleared < step {
+        let left = step - cleared
+        if cur < dl_len {
+            let end = min_u64(dl_len, cur + left)
+            for i in cur..end {
+                synth.delay.buf_l[i] = 0.0f32
+                synth.delay.buf_r[i] = 0.0f32
+            }
+            cleared += end - cur
+            cur = end
+        } else if cur < dl_len + r0 {
+            let off = cur - dl_len
+            let end = min_u64(r0, off + left)
+            for i in off..end { synth.reverb.d0[i] = 0.0f32 }
+            cleared += end - off
+            cur = dl_len + end
+        } else if cur < dl_len + r0 + r1 {
+            let off = cur - dl_len - r0
+            let end = min_u64(r1, off + left)
+            for i in off..end { synth.reverb.d1[i] = 0.0f32 }
+            cleared += end - off
+            cur = dl_len + r0 + end
+        } else if cur < dl_len + r0 + r1 + r2 {
+            let off = cur - dl_len - r0 - r1
+            let end = min_u64(r2, off + left)
+            for i in off..end { synth.reverb.d2[i] = 0.0f32 }
+            cleared += end - off
+            cur = dl_len + r0 + r1 + end
+        } else {
+            let off = cur - dl_len - r0 - r1 - r2
+            let end = min_u64(r3, off + left)
+            for i in off..end { synth.reverb.d3[i] = 0.0f32 }
+            cleared += end - off
+            cur = dl_len + r0 + r1 + r2 + end
+        }
+    }
+    if cur < total {
+        return (cur, cleared, false)
+    }
+    let vc = synth.voices.len()
+    let c0 = std.f32.cos(PI_F32 * 0.25f32)
+    let s0 = std.f32.sin(PI_F32 * 0.25f32)
+    for i in 0u64..vc {
+        synth.voices.active[i] = 0u32
+        synth.voices.age[i] = 0u64
+        synth.voices.note[i] = 60.0f32
+        synth.voices.freq_hz[i] = 261.6256f32
+        synth.voices.velocity[i] = 0.0f32
+        synth.voices.pan[i] = 0.0f32
+        synth.voices.phase[i] = 0.0f32
+        synth.voices.tri_state[i] = 0.0f32
+        synth.voices.env_stage[i] = 0u32
+        synth.voices.env_value[i] = 0.0f32
+        synth.voices.env_rel_start[i] = 0.0f32
+        synth.voices.amp[i] = 0.0f32
+        synth.voices.svf_ic1[i] = 0.0f32
+        synth.voices.svf_ic2[i] = 0.0f32
+        let sb = i * 4u64
+        synth.sub_phases[sb] = 0.13f32
+        synth.sub_phases[sb + 1u64] = 0.37f32
+        synth.sub_phases[sb + 2u64] = 0.61f32
+        synth.sub_phases[sb + 3u64] = 0.83f32
+        synth.pan_l[i] = c0
+        synth.pan_r[i] = s0
+        synth.svf_fc[i] = -1.0f32
+    }
+    synth.next_age = 1u64
+    let sr = sanitize_sample_rate(synth.sample_rate)
+    synth.cut = Smooth.new(synth.patch.cutoff_hz, 12.0f32, sr)
+    synth.gain = Smooth.new(synth.patch.master_gain, 20.0f32, sr)
+    synth.delay.write_pos = 0u64
+    synth.delay.damp_l = 0.0f32
+    synth.delay.damp_r = 0.0f32
+    synth.reverb.pos = [0u64, 0u64, 0u64, 0u64]
+    synth.reverb.lp = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    synth.active_count = 0u64
+    synth.delay_touched = false
+    synth.reverb_touched = false
+    synth.svf_res = -1.0f32
+    (0u64, cleared, true)
+}
+
+pub fn PolySynth.reset_all(mut synth: PolySynth) {
+    let cur = 0u64
+    let done = false
+    while !done {
+        let (nc, _, d) = synth.reset_step(cur, 1000000u64)
+        cur = nc
+        done = d
     }
 }
 
@@ -891,8 +1032,10 @@ pub fn PolySynth.note_on(mut synth: PolySynth, midi_note: f32, velocity: f32, pa
     let note = clamp_f32(midi_note, 0.0f32, 136.0f32)
     let vel = clamp01(velocity)
     let p = clamp_f32(pan, -1.0f32, 1.0f32)
-    let was_same = synth.voices.active[slot] != 0u32 && synth.voices.note[slot].round() == note.round()
+    let was_active = synth.voices.active[slot] != 0u32
+    let was_same = was_active && synth.voices.note[slot].round() == note.round()
 
+    if !was_active { synth.active_count = synth.active_count + 1u64 }
     synth.voices.active[slot] = 1u32
     synth.voices.age[slot] = synth.next_age
     synth.next_age = synth.next_age.wrapping_add(1u64)
@@ -900,6 +1043,9 @@ pub fn PolySynth.note_on(mut synth: PolySynth, midi_note: f32, velocity: f32, pa
     synth.voices.freq_hz[slot] = midi_to_hz(note)
     synth.voices.velocity[slot] = vel
     synth.voices.pan[slot] = p
+    synth.pan_l[slot] = std.f32.cos((p + 1.0f32) * (PI_F32 * 0.25f32))
+    synth.pan_r[slot] = std.f32.sin((p + 1.0f32) * (PI_F32 * 0.25f32))
+    synth.svf_fc[slot] = -1.0f32
     synth.voices.env_stage[slot] = 1u32
     if !was_same {
         synth.voices.env_value[slot] = clamp01(synth.voices.env_value[slot] * 0.25f32)
@@ -933,101 +1079,329 @@ pub fn PolySynth.all_notes_off(mut synth: PolySynth) {
 
 pub fn PolySynth.render_sample(mut synth: PolySynth) -> StereoSample {
     let sr = sanitize_sample_rate(synth.sample_rate)
-    let mix_l: f32 = 0.0f32
-    let mix_r: f32 = 0.0f32
-    let n = synth.voices.len()
-    let adsr = AdsrParams.sanitized(synth.patch.adsr)
-    let lim = SoftLimiter { drive: synth.patch.limiter_drive, ceiling: synth.patch.limiter_ceiling }
     synth.cut.aim(clamp_f32(synth.patch.cutoff_hz, 20.0f32, sr * 0.45f32))
     synth.gain.aim(clamp_f32(synth.patch.master_gain, 0.0f32, 4.0f32))
     let cutoff_now = synth.cut.next()
     let mg = synth.gain.next()
 
-    for i in 0u64..n {
-        if synth.voices.active[i] == 0u32 {
-            continue
-        }
-        let env = AdsrEnv {
-            stage: adsr_stage_from_u32(synth.voices.env_stage[i])
-            value: synth.voices.env_value[i]
-            release_start: synth.voices.env_rel_start[i]
-        }
-        let env_out = env.tick(adsr, sr)
-        synth.voices.env_stage[i] = adsr_stage_to_u32(env.stage)
-        synth.voices.env_value[i] = env.value
-        synth.voices.env_rel_start[i] = env.release_start
-        // A voice is released only once its amplitude has reached zero.
-        let want = if env.is_active() { env_out * synth.voices.velocity[i] } else { 0.0f32 }
-        let amp = synth.voices.amp[i]
-        amp = flush_denormal(amp + (want - amp) * synth.amp_coeff)
-        synth.voices.amp[i] = amp
-        if !env.is_active() && amp <= 1.0e-5f32 {
-            synth.voices.active[i] = 0u32
-            synth.voices.amp[i] = 0.0f32
-            continue
-        }
+    if synth.active_count == 0u64 && !synth.delay_touched && !synth.reverb_touched {
+        return StereoSample.new(0.0f32, 0.0f32)
+    }
 
-        let sb = i * 4u64
-        let osc = Oscillator {
-            waveform: synth.patch.waveform
-            phase: synth.voices.phase[i]
-            sub_phases: [
-                synth.sub_phases[sb],
-                synth.sub_phases[sb + 1u64],
-                synth.sub_phases[sb + 2u64],
-                synth.sub_phases[sb + 3u64],
-            ]
-            pulse_width: synth.patch.pulse_width
-            detune: synth.patch.detune
-            tri_state: synth.voices.tri_state[i]
-        }
-        let raw_st = osc.next_stereo(synth.voices.freq_hz[i], sr)
-        synth.voices.phase[i] = osc.phase
-        synth.voices.tri_state[i] = osc.tri_state
-        synth.sub_phases[sb] = osc.sub_phases[0u64]
-        synth.sub_phases[sb + 1u64] = osc.sub_phases[1u64]
-        synth.sub_phases[sb + 2u64] = osc.sub_phases[2u64]
-        synth.sub_phases[sb + 3u64] = osc.sub_phases[3u64]
+    let mix_l: f32 = 0.0f32
+    let mix_r: f32 = 0.0f32
+    let n = synth.voices.len()
+    let adsr = AdsrParams.sanitized(synth.patch.adsr)
+    let lim = SoftLimiter { drive: synth.patch.limiter_drive, ceiling: synth.patch.limiter_ceiling }
 
-        let raw_mono = 0.5f32 * (raw_st.l + raw_st.r)
-        let fc = clamp_f32(cutoff_now + synth.patch.filter_env_hz * env_out, 20.0f32, sr * 0.45f32)
-        let svf = ZdfSvf {
-            ic1eq: synth.voices.svf_ic1[i]
-            ic2eq: synth.voices.svf_ic2[i]
-            cutoff_hz: fc
-            resonance: synth.patch.resonance
-            mode: synth.patch.filter_mode
+    if synth.active_count > 0u64 {
+        let res = clamp_f32(synth.patch.resonance, 0.0f32, 0.98f32)
+        if res != synth.svf_res {
+            synth.svf_res = res
+            synth.svf_k = 2.0f32 - 1.9f32 * res
+            for i in 0u64..n { synth.svf_fc[i] = -1.0f32 }
         }
-        let filt_m = svf.process(raw_mono, sr)
-        synth.voices.svf_ic1[i] = svf.ic1eq
-        synth.voices.svf_ic2[i] = svf.ic2eq
+        let svf_k = synth.svf_k
+        let fmode = synth.patch.filter_mode
+        for i in 0u64..n {
+            if synth.voices.active[i] == 0u32 {
+                continue
+            }
+            let env = AdsrEnv {
+                stage: adsr_stage_from_u32(synth.voices.env_stage[i])
+                value: synth.voices.env_value[i]
+                release_start: synth.voices.env_rel_start[i]
+            }
+            let env_out = env.tick(adsr, sr)
+            synth.voices.env_stage[i] = adsr_stage_to_u32(env.stage)
+            synth.voices.env_value[i] = env.value
+            synth.voices.env_rel_start[i] = env.release_start
+            // A voice is released only once its amplitude has reached zero.
+            let want = if env.is_active() { env_out * synth.voices.velocity[i] } else { 0.0f32 }
+            let amp = synth.voices.amp[i]
+            amp = flush_denormal(amp + (want - amp) * synth.amp_coeff)
+            synth.voices.amp[i] = amp
+            if !env.is_active() && amp <= 1.0e-5f32 {
+                synth.voices.active[i] = 0u32
+                synth.voices.amp[i] = 0.0f32
+                if synth.active_count > 0u64 { synth.active_count = synth.active_count - 1u64 }
+                continue
+            }
 
-        let spread_diff = (raw_st.l - raw_st.r) * 0.35f32
-        let gain = amp
-        let pan = clamp_f32(synth.voices.pan[i], -1.0f32, 1.0f32)
-        let pl = std.f32.cos((pan + 1.0f32) * (PI_F32 * 0.25f32))
-        let pr = std.f32.sin((pan + 1.0f32) * (PI_F32 * 0.25f32))
-        mix_l = mix_l + (filt_m + spread_diff) * gain * pl
-        mix_r = mix_r + (filt_m - spread_diff) * gain * pr
+            let sb = i * 4u64
+            let osc = Oscillator {
+                waveform: synth.patch.waveform
+                phase: synth.voices.phase[i]
+                sub_phases: [
+                    synth.sub_phases[sb],
+                    synth.sub_phases[sb + 1u64],
+                    synth.sub_phases[sb + 2u64],
+                    synth.sub_phases[sb + 3u64],
+                ]
+                pulse_width: synth.patch.pulse_width
+                detune: synth.patch.detune
+                tri_state: synth.voices.tri_state[i]
+            }
+            let raw_st = osc.next_stereo(synth.voices.freq_hz[i], sr)
+            synth.voices.phase[i] = osc.phase
+            synth.voices.tri_state[i] = osc.tri_state
+            synth.sub_phases[sb] = osc.sub_phases[0u64]
+            synth.sub_phases[sb + 1u64] = osc.sub_phases[1u64]
+            synth.sub_phases[sb + 2u64] = osc.sub_phases[2u64]
+            synth.sub_phases[sb + 3u64] = osc.sub_phases[3u64]
+
+            let raw_mono = 0.5f32 * (raw_st.l + raw_st.r)
+            let fc = clamp_f32(cutoff_now + synth.patch.filter_env_hz * env_out, 20.0f32, sr * 0.45f32)
+            let fc_clamped = clamp_f32(clamp_f32(fc, 20.0f32, 22000.0f32), 20.0f32, sr * 0.45f32)
+            if fc_clamped != synth.svf_fc[i] {
+                let g = clamp_f32(std.f32.tan(PI_F32 * fc_clamped / sr), 0.0001f32, 16.0f32)
+                let a1 = 1.0f32 / (1.0f32 + g * (g + svf_k))
+                let a2 = g * a1
+                let a3 = g * a2
+                synth.svf_fc[i] = fc_clamped
+                synth.svf_a1[i] = a1
+                synth.svf_a2[i] = a2
+                synth.svf_a3[i] = a3
+            }
+            let x = finite_or(raw_mono, 0.0f32)
+            let ic1 = flush_denormal(synth.voices.svf_ic1[i])
+            let ic2 = flush_denormal(synth.voices.svf_ic2[i])
+            let v3 = x - ic2
+            let v1 = synth.svf_a1[i] * ic1 + synth.svf_a2[i] * v3
+            let v2 = ic2 + synth.svf_a2[i] * ic1 + synth.svf_a3[i] * v3
+            synth.voices.svf_ic1[i] = clamp_f32(flush_denormal(2.0f32 * v1 - ic1), -16.0f32, 16.0f32)
+            synth.voices.svf_ic2[i] = clamp_f32(flush_denormal(2.0f32 * v2 - ic2), -16.0f32, 16.0f32)
+            let filt_raw = match fmode {
+                FilterMode.LowPass => v2
+                FilterMode.BandPass => v1
+                FilterMode.HighPass => x - svf_k * v1 - v2
+                FilterMode.Notch => x - svf_k * v1
+            }
+            let filt_m = finite_or(filt_raw, 0.0f32)
+
+            let spread_diff = (raw_st.l - raw_st.r) * 0.35f32
+            let gain = amp
+            let pl = synth.pan_l[i]
+            let pr = synth.pan_r[i]
+            mix_l = mix_l + (filt_m + spread_diff) * gain * pl
+            mix_r = mix_r + (filt_m - spread_diff) * gain * pr
+        }
     }
 
     let dry = StereoSample.new(mix_l * mg, mix_r * mg)
-    synth.delay.mix = clamp01(synth.patch.delay_mix)
-    synth.delay.feedback = clamp_f32(synth.patch.delay_feedback, 0.0f32, 0.92f32)
-    let delayed = synth.delay.process(dry)
-    synth.reverb.mix = clamp01(synth.patch.reverb_mix)
-    synth.reverb.feedback = clamp_f32(synth.patch.reverb_feedback, 0.0f32, 0.94f32)
-    synth.reverb.damping = clamp_f32(synth.patch.reverb_damping, 0.0f32, 0.92f32)
-    let wet = synth.reverb.process(delayed)
+    let dmix = clamp01(synth.patch.delay_mix)
+    let delayed = if dmix <= 0.0f32 && !synth.delay_touched {
+        StereoSample.new(finite_or(dry.l, 0.0f32), finite_or(dry.r, 0.0f32))
+    } else {
+        if dmix > 0.0f32 && (dry.l != 0.0f32 || dry.r != 0.0f32) { synth.delay_touched = true }
+        if !synth.delay_touched {
+            StereoSample.new(finite_or(dry.l, 0.0f32), finite_or(dry.r, 0.0f32))
+        } else {
+            synth.delay.mix = dmix
+            synth.delay.feedback = clamp_f32(synth.patch.delay_feedback, 0.0f32, 0.92f32)
+            synth.delay.process(dry)
+        }
+    }
+    let rmix = clamp01(synth.patch.reverb_mix)
+    let wet = if rmix <= 0.0f32 && !synth.reverb_touched {
+        StereoSample.new(finite_or(delayed.l, 0.0f32), finite_or(delayed.r, 0.0f32))
+    } else {
+        if rmix > 0.0f32 && (delayed.l != 0.0f32 || delayed.r != 0.0f32) { synth.reverb_touched = true }
+        if !synth.reverb_touched {
+            StereoSample.new(finite_or(delayed.l, 0.0f32), finite_or(delayed.r, 0.0f32))
+        } else {
+            synth.reverb.mix = rmix
+            synth.reverb.feedback = clamp_f32(synth.patch.reverb_feedback, 0.0f32, 0.94f32)
+            synth.reverb.damping = clamp_f32(synth.patch.reverb_damping, 0.0f32, 0.92f32)
+            synth.reverb.process(delayed)
+        }
+    }
     lim.process_stereo(wet)
 }
 
 pub fn PolySynth.render_block(mut synth: PolySynth, mut out_l: [f32], mut out_r: [f32]) {
     let n = min_u64(out_l.len(), out_r.len())
+    if n == 0u64 { return }
+    let sr = sanitize_sample_rate(synth.sample_rate)
+    let aim_cut = clamp_f32(synth.patch.cutoff_hz, 20.0f32, sr * 0.45f32)
+    let aim_gain = clamp_f32(synth.patch.master_gain, 0.0f32, 4.0f32)
+    synth.cut.aim(aim_cut)
+    synth.gain.aim(aim_gain)
+
+    if synth.active_count == 0u64 && !synth.delay_touched && !synth.reverb_touched {
+        for i in 0u64..n {
+            let _ = synth.cut.next()
+            let _ = synth.gain.next()
+            out_l[i] = 0.0f32
+            out_r[i] = 0.0f32
+        }
+        return
+    }
+
+    // Fall back to sample-by-sample if cutoff or gain smoothers are currently moving.
+    if synth.cut.value != synth.cut.target || synth.gain.value != synth.gain.target {
+        for i in 0u64..n {
+            let s = synth.render_sample()
+            out_l[i] = s.l
+            out_r[i] = s.r
+        }
+        return
+    }
+
+    let cutoff_now = synth.cut.value
+    let mg = synth.gain.value
     for i in 0u64..n {
-        let s = synth.render_sample()
-        out_l[i] = s.l
-        out_r[i] = s.r
+        out_l[i] = 0.0f32
+        out_r[i] = 0.0f32
+    }
+
+    if synth.active_count > 0u64 {
+        let vcount = synth.voices.len()
+        let adsr = AdsrParams.sanitized(synth.patch.adsr)
+        let res = clamp_f32(synth.patch.resonance, 0.0f32, 0.98f32)
+        if res != synth.svf_res {
+            synth.svf_res = res
+            synth.svf_k = 2.0f32 - 1.9f32 * res
+            for vi in 0u64..vcount { synth.svf_fc[vi] = -1.0f32 }
+        }
+        let svf_k = synth.svf_k
+        let fmode = synth.patch.filter_mode
+        let fenv = synth.patch.filter_env_hz
+        let amp_coeff = synth.amp_coeff
+        let wf = synth.patch.waveform
+        let pw = synth.patch.pulse_width
+        let detune = synth.patch.detune
+
+        // Voice-outer loop keeps oscillator, envelope and SVF state in registers across the chunk.
+        for vi in 0u64..vcount {
+            if synth.voices.active[vi] == 0u32 { continue }
+            let env = AdsrEnv {
+                stage: adsr_stage_from_u32(synth.voices.env_stage[vi])
+                value: synth.voices.env_value[vi]
+                release_start: synth.voices.env_rel_start[vi]
+            }
+            let vel = synth.voices.velocity[vi]
+            let amp = synth.voices.amp[vi]
+            let freq = synth.voices.freq_hz[vi]
+            let sb = vi * 4u64
+            let osc = Oscillator {
+                waveform: wf
+                phase: synth.voices.phase[vi]
+                sub_phases: [
+                    synth.sub_phases[sb],
+                    synth.sub_phases[sb + 1u64],
+                    synth.sub_phases[sb + 2u64],
+                    synth.sub_phases[sb + 3u64],
+                ]
+                pulse_width: pw
+                detune: detune
+                tri_state: synth.voices.tri_state[vi]
+            }
+            let ic1 = synth.voices.svf_ic1[vi]
+            let ic2 = synth.voices.svf_ic2[vi]
+            let last_fc = synth.svf_fc[vi]
+            let a1 = synth.svf_a1[vi]
+            let a2 = synth.svf_a2[vi]
+            let a3 = synth.svf_a3[vi]
+            let pl = synth.pan_l[vi]
+            let pr = synth.pan_r[vi]
+
+            for si in 0u64..n {
+                let env_out = env.tick(adsr, sr)
+                let want = if env.is_active() { env_out * vel } else { 0.0f32 }
+                amp = flush_denormal(amp + (want - amp) * amp_coeff)
+                if !env.is_active() && amp <= 1.0e-5f32 {
+                    synth.voices.active[vi] = 0u32
+                    amp = 0.0f32
+                    if synth.active_count > 0u64 { synth.active_count = synth.active_count - 1u64 }
+                    break
+                }
+                let raw_st = osc.next_stereo(freq, sr)
+                let raw_mono = 0.5f32 * (raw_st.l + raw_st.r)
+                let fc = clamp_f32(cutoff_now + fenv * env_out, 20.0f32, sr * 0.45f32)
+                let fc_clamped = clamp_f32(clamp_f32(fc, 20.0f32, 22000.0f32), 20.0f32, sr * 0.45f32)
+                if fc_clamped != last_fc {
+                    let g = clamp_f32(std.f32.tan(PI_F32 * fc_clamped / sr), 0.0001f32, 16.0f32)
+                    a1 = 1.0f32 / (1.0f32 + g * (g + svf_k))
+                    a2 = g * a1
+                    a3 = g * a2
+                    last_fc = fc_clamped
+                }
+                let x = finite_or(raw_mono, 0.0f32)
+                let c1 = flush_denormal(ic1)
+                let c2 = flush_denormal(ic2)
+                let v3 = x - c2
+                let v1 = a1 * c1 + a2 * v3
+                let v2 = c2 + a2 * c1 + a3 * v3
+                ic1 = clamp_f32(flush_denormal(2.0f32 * v1 - c1), -16.0f32, 16.0f32)
+                ic2 = clamp_f32(flush_denormal(2.0f32 * v2 - c2), -16.0f32, 16.0f32)
+                let filt_raw = match fmode {
+                    FilterMode.LowPass => v2
+                    FilterMode.BandPass => v1
+                    FilterMode.HighPass => x - svf_k * v1 - v2
+                    FilterMode.Notch => x - svf_k * v1
+                }
+                let filt_m = finite_or(filt_raw, 0.0f32)
+                let spread_diff = (raw_st.l - raw_st.r) * 0.35f32
+                out_l[si] = out_l[si] + (filt_m + spread_diff) * amp * pl
+                out_r[si] = out_r[si] + (filt_m - spread_diff) * amp * pr
+            }
+
+            synth.voices.env_stage[vi] = adsr_stage_to_u32(env.stage)
+            synth.voices.env_value[vi] = env.value
+            synth.voices.env_rel_start[vi] = env.release_start
+            synth.voices.amp[vi] = amp
+            synth.voices.phase[vi] = osc.phase
+            synth.voices.tri_state[vi] = osc.tri_state
+            synth.sub_phases[sb] = osc.sub_phases[0u64]
+            synth.sub_phases[sb + 1u64] = osc.sub_phases[1u64]
+            synth.sub_phases[sb + 2u64] = osc.sub_phases[2u64]
+            synth.sub_phases[sb + 3u64] = osc.sub_phases[3u64]
+            synth.voices.svf_ic1[vi] = ic1
+            synth.voices.svf_ic2[vi] = ic2
+            synth.svf_fc[vi] = last_fc
+            synth.svf_a1[vi] = a1
+            synth.svf_a2[vi] = a2
+            synth.svf_a3[vi] = a3
+        }
+    }
+
+    let dmix = clamp01(synth.patch.delay_mix)
+    let rmix = clamp01(synth.patch.reverb_mix)
+    synth.delay.mix = dmix
+    synth.delay.feedback = clamp_f32(synth.patch.delay_feedback, 0.0f32, 0.92f32)
+    synth.reverb.mix = rmix
+    synth.reverb.feedback = clamp_f32(synth.patch.reverb_feedback, 0.0f32, 0.94f32)
+    synth.reverb.damping = clamp_f32(synth.patch.reverb_damping, 0.0f32, 0.92f32)
+    let drive = clamp_f32(synth.patch.limiter_drive, 0.1f32, 16.0f32)
+    let ceil_v = clamp_f32(synth.patch.limiter_ceiling, 0.05f32, 1.0f32)
+
+    for i in 0u64..n {
+        let dry = StereoSample.new(out_l[i] * mg, out_r[i] * mg)
+        let delayed = if dmix <= 0.0f32 && !synth.delay_touched {
+            StereoSample.new(finite_or(dry.l, 0.0f32), finite_or(dry.r, 0.0f32))
+        } else {
+            if dmix > 0.0f32 && (dry.l != 0.0f32 || dry.r != 0.0f32) { synth.delay_touched = true }
+            if !synth.delay_touched {
+                StereoSample.new(finite_or(dry.l, 0.0f32), finite_or(dry.r, 0.0f32))
+            } else {
+                synth.delay.process(dry)
+            }
+        }
+        let wet = if rmix <= 0.0f32 && !synth.reverb_touched {
+            StereoSample.new(finite_or(delayed.l, 0.0f32), finite_or(delayed.r, 0.0f32))
+        } else {
+            if rmix > 0.0f32 && (delayed.l != 0.0f32 || delayed.r != 0.0f32) { synth.reverb_touched = true }
+            if !synth.reverb_touched {
+                StereoSample.new(finite_or(delayed.l, 0.0f32), finite_or(delayed.r, 0.0f32))
+            } else {
+                synth.reverb.process(delayed)
+            }
+        }
+        let fl = finite_or(wet.l, 0.0f32)
+        let fr = finite_or(wet.r, 0.0f32)
+        out_l[i] = if fl == 0.0f32 { 0.0f32 } else { soft_clip_tanh(fl * drive) * ceil_v }
+        out_r[i] = if fr == 0.0f32 { 0.0f32 } else { soft_clip_tanh(fr * drive) * ceil_v }
     }
 }
 
