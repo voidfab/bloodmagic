@@ -1210,7 +1210,16 @@ async function run() {
     if (!send(data, (q, n) => api.image_ready(id, token, width, height, q, n))) decodeImage();
   }
 
+  // Optional: view hears which rows of the canvas the window shows, in canvas pixels, before the frame in which they change.
+  let shown = [];
+  function look() {
+    const r = canvas.getBoundingClientRect(), k = canvas.height / r.height;
+    const top = Math.max(0, -r.top) * k, bottom = Math.min(r.height, innerHeight - r.top) * k;
+    if (top !== shown[0] || bottom !== shown[1]) api.view(id, ...(shown = [top, bottom]));
+  }
+
   function paint(time) {
+    if (api.view) look();
     const clock = stream && device?.state === "running" ? device.currentTime : -1;
     if (devices.size) { syncDevices(); devices.get(4)?.read?.(time / 1000); }
     const quiet = reduceFromLink || reduced.matches;
