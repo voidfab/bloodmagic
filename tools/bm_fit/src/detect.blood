@@ -9,6 +9,7 @@ pub enum FaultKind {
     RepeatedCall
     DripWater
     LevelDropOnOpen
+    FlatHiss
 }
 
 pub fn FaultKind.code(k: FaultKind) -> str {
@@ -18,6 +19,7 @@ pub fn FaultKind.code(k: FaultKind) -> str {
         .RepeatedCall => "repeated_call"
         .DripWater => "drip_water"
         .LevelDropOnOpen => "level_drop_on_open"
+        .FlatHiss => "flat_hiss"
     }
 }
 
@@ -910,6 +912,143 @@ fn detect_level_drop_on_open(c: Clip) -> Vec<Finding> {
     match best { .Some(f) => [f], .None => [] }
 }
 
+/// Detect Fault 6: long stretches where a wide high band (2-16 kHz) is featureless noise in time and pitch.
+fn detect_flat_hiss(s: bm_sound_look.Sound, offset_s: f64) -> Vec<Finding> {
+    let m = mono_of(s)
+    let nfft = 2048u64
+    let hop = 512u64
+    if m.len() < nfft * 4u64 { return [] }
+    let .Some(plan) = bm_audio_dsp_pro.FftPlan.new(nfft) else { return [] }
+    let rate = s.rate
+    let bin_hz = rate / nfft.to_f64()
+    let f_lo = 2000.0f64
+    let f_hi = std.f64.min(16000.0, 0.45 * rate)
+    let k_lo = std.num.max(2u64, (f_lo / bin_hz).ceil().to_u64())
+    let k_hi = std.num.min(nfft / 2u64, (f_hi / bin_hz).floor().to_u64() + 1u64)
+    let k_full = std.num.max(1u64, (60.0 / bin_hz).floor().to_u64())
+    if k_hi <= k_lo + 16u64 { return [] }
+    let nb = k_hi - k_lo
+    let frames = (m.len() - nfft) / hop + 1u64
+    let hop_s = hop.to_f64() / rate
+    let win_f = std.num.max(16u64, (2.0 / hop_s).round().to_u64())
+    let step_f = std.num.max(8u64, (0.5 / hop_s).round().to_u64())
+    if frames < win_f { return [] }
+
+    let win: Vec<f64> = Vec.with_capacity(nfft)
+    for i in 0u64..nfft { win.push(0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / nfft.to_f64())) }
+    let re: Vec<f64> = Vec.filled(nfft, 0.0f64)
+    let im: Vec<f64> = Vec.filled(nfft, 0.0f64)
+    let norm = (nfft.to_f64() * nfft.to_f64()) / 4.0
+    let hi_db: Vec<f64> = Vec.with_capacity(frames)
+    let hi_frac: Vec<f64> = Vec.with_capacity(frames)
+    // Store per-frame 2-16 kHz bin powers in flat row-major buffer for fast window mean spectrum
+    let hi_p: Vec<f64> = Vec.with_capacity(frames * nb)
+    for fr in 0u64..frames {
+        let off = fr * hop
+        for i in 0u64..nfft { re[i] = m[off + i] * win[i]; im[i] = 0.0 }
+        let _ = plan.run(mut re[0u64..nfft], mut im[0u64..nfft], false)
+        let (hsum, tsum) = (1.0e-18f64, 1.0e-18f64)
+        for k in k_full..nfft / 2u64 {
+            let p = re[k] * re[k] + im[k] * im[k] + 1.0e-18
+            tsum += p
+            if k >= k_lo && k < k_hi {
+                hsum += p
+                hi_p.push(p)
+            }
+        }
+        hi_db.push(db10(hsum / norm))
+        hi_frac.push(hsum / tsum)
+    }
+
+    // Scan 2.0 s windows (step 0.5 s) for featureless broadband hiss
+    let hits: Vec<(f64, f64, f64, f64, f64)> = []
+    let mean_sp: Vec<f64> = Vec.filled(nb, 0.0f64)
+    let sp_db: Vec<f64> = Vec.filled(nb, 0.0f64)
+    let st = 0u64
+    while st + win_f <= frames {
+        let en = st + win_f
+        let w_db = hi_db[st..en]
+        let w_fr = hi_frac[st..en]
+        let med_rms = median_vec(w_db)
+        let med_frac = median_vec(w_fr)
+        if med_rms > -50.0 && med_frac >= 0.15 {
+            let mu = 0.0f64
+            let out3_n = 0u64
+            for i in st..en {
+                mu += hi_db[i]
+                if std.f64.abs(hi_db[i] - med_rms) > 3.0 { out3_n += 1u64 }
+            }
+            mu /= win_f.to_f64()
+            let vv = 0.0f64
+            for i in st..en { let d = hi_db[i] - mu; vv += d * d }
+            let sd_hi = std.f64.sqrt(vv / win_f.to_f64())
+            let out3 = out3_n.to_f64() / win_f.to_f64()
+            if sd_hi <= 1.8 && out3 <= 0.10 {
+                for b in 0u64..nb { mean_sp[b] = 0.0 }
+                for fr in st..en {
+                    let row = fr * nb
+                    for b in 0u64..nb { mean_sp[b] += hi_p[row + b] }
+                }
+                let (ln_sum, ar_sum, pk_db) = (0.0f64, 0.0f64, -180.0f64)
+                for b in 0u64..nb {
+                    let v = mean_sp[b] / win_f.to_f64()
+                    ln_sum += std.f64.ln(std.f64.max(v, 1.0e-18))
+                    ar_sum += v
+                    let d = db10(v)
+                    sp_db[b] = d
+                    if d > pk_db { pk_db = d }
+                }
+                let mean_sfm = std.f64.exp(ln_sum / nb.to_f64()) / std.f64.max(ar_sum / nb.to_f64(), 1.0e-18)
+                let peak_prom = pk_db - median_vec(sp_db[..])
+                if mean_sfm >= 0.72 && peak_prom <= 4.8 {
+                    hits.push((st.to_f64() * hop_s, en.to_f64() * hop_s, mean_sfm, peak_prom, sd_hi))
+                }
+            }
+        }
+        st += step_f
+    }
+    if hits.len() == 0u64 { return [] }
+
+    // Merge adjacent/overlapping hiss windows (bridging brief <= 1.6 s dips) and flag stretches >= 5.5 s
+    let out: Vec<Finding> = []
+    let (r0, r1, sfm_s, pk_s, sd_s, r_n) = (hits[0].0, hits[0].1, hits[0].2, hits[0].3, hits[0].4, 1u64)
+    for i in 1u64..hits.len() {
+        let h = hits[i]
+        if h.0 <= r1 + 1.6 {
+            r1 = h.1; sfm_s += h.2; pk_s += h.3; sd_s += h.4; r_n += 1u64
+        } else {
+            if r1 - r0 >= 5.5 {
+                let sf = sfm_s / r_n.to_f64()
+                let pk = pk_s / r_n.to_f64()
+                let sd = sd_s / r_n.to_f64()
+                out.push(Finding {
+                    kind: .FlatHiss
+                    from_s: offset_s + r0
+                    to_s: offset_s + r1
+                    hz: 6000.0
+                    summary: "flat featureless hiss across 2-16 kHz for ${bm_sound_look.fixed(r1 - r0, 1u32)} s (${bm_sound_look.fixed(offset_s + r0, 1u32)}-${bm_sound_look.fixed(offset_s + r1, 1u32)} s; flatness ${bm_sound_look.fixed(sf, 2u32)}, max peak +${bm_sound_look.fixed(pk, 1u32)} dB, time std ${bm_sound_look.fixed(sd, 2u32)} dB)"
+                    detail: "dur_s=${bm_sound_look.fixed(r1 - r0, 2u32)} sfm=${bm_sound_look.fixed(sf, 3u32)} peak_db=${bm_sound_look.fixed(pk, 2u32)} time_std_db=${bm_sound_look.fixed(sd, 2u32)}"
+                })
+            }
+            r0 = h.0; r1 = h.1; sfm_s = h.2; pk_s = h.3; sd_s = h.4; r_n = 1u64
+        }
+    }
+    if r1 - r0 >= 5.5 {
+        let sf = sfm_s / r_n.to_f64()
+        let pk = pk_s / r_n.to_f64()
+        let sd = sd_s / r_n.to_f64()
+        out.push(Finding {
+            kind: .FlatHiss
+            from_s: offset_s + r0
+            to_s: offset_s + r1
+            hz: 6000.0
+            summary: "flat featureless hiss across 2-16 kHz for ${bm_sound_look.fixed(r1 - r0, 1u32)} s (${bm_sound_look.fixed(offset_s + r0, 1u32)}-${bm_sound_look.fixed(offset_s + r1, 1u32)} s; flatness ${bm_sound_look.fixed(sf, 2u32)}, max peak +${bm_sound_look.fixed(pk, 1u32)} dB, time std ${bm_sound_look.fixed(sd, 2u32)} dB)"
+            detail: "dur_s=${bm_sound_look.fixed(r1 - r0, 2u32)} sfm=${bm_sound_look.fixed(sf, 3u32)} peak_db=${bm_sound_look.fixed(pk, 2u32)} time_std_db=${bm_sound_look.fixed(sd, 2u32)}"
+        })
+    }
+    move out
+}
+
 pub fn audit_clip(made: Clip, refs: [Clip]) -> AuditReport {
     let (stats, g, tracks) = measure_texture(made.sound)
     let ref_diffs: Vec<TextureDiff> = []
@@ -930,6 +1069,7 @@ pub fn audit_clip(made: Clip, refs: [Clip]) -> AuditReport {
     for f in detect_repeated_calls(g, made.offset_s) { findings.push(f.clone()) }
     for f in detect_even_lone_events(g, made.offset_s) { findings.push(f.clone()) }
     for f in detect_drip_water(made.sound, g, first_ref_stats, made.offset_s) { findings.push(f.clone()) }
+    for f in detect_flat_hiss(made.sound, made.offset_s) { findings.push(f.clone()) }
     AuditReport {
         made_name: made.sound.name.clone()
         seconds: made.sound.seconds()
