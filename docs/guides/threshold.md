@@ -1,6 +1,6 @@
 # Threshold
 
-[Watch the Grand Canyon film](../web_threshold/?film=1) · [Watch Sightline](../web_threshold/?site=crater&film=1) · [Explore the survey](../web_threshold/) · [Walk the Seattle waterfront](../web_threshold/?site=seattle&play=1) · [Fly over Mount St. Helens](../web_threshold/?site=crater&play=1) · [Open the original drawing](../web_blueprint_studio/desk.html?view=depot)
+[Watch the Grand Canyon film](../web_threshold/?film=1) · [Watch Sightline](../web_threshold/?site=crater&film=1) · [Explore the survey](../web_threshold/) · [Walk the Seattle waterfront](../web_threshold/?site=seattle&play=1) · [Fly over Mount St. Helens](../web_threshold/?site=crater&play=1) · [Walk Monitor Ridge](../web_threshold/?site=crater&view=hike) · [Open the original drawing](../web_blueprint_studio/desk.html?view=depot)
 
 The little patch of light inside the keyhole is the Grand Canyon. Follow the railway to the station, lift the residence off the waiting room, then find the same door in a century-old plan. The last stop leads back through the lock.
 
@@ -57,6 +57,69 @@ blood run threshold.main -- --query '?site=crater&view=sightline' --score > snow
 ```
 
 The CSV gives all 128 stations and their MIDI notes. The heights for this survey use NAVD88. To hear your own section, use the same commands with `--open plan.blueprint.json --terrain surface.tif --query '?target=CAM-01&view=scope'` in place of the crater query. Use the tag of a camera in the registered plan. Adjust `pan` and `tilt` in degrees or use `--point` to aim at a point in the covered area. The arrangement and tempo stay the same.
+
+## Walk at street level
+
+[Grand Canyon Village](../web_threshold/?view=walk) · [Seattle waterfront](../web_threshold/?site=seattle&view=walk) · [Crater survey](../web_threshold/?site=crater&view=walk)
+
+Choose **On foot** or press **W** at the depot or waterfront. The Grand Canyon example opens facing the depot across the tracks. The waterfront opens on a mapped street near the survey origin. From an open instrument, **W** puts the eye on the ground under the lens where the footprint permits. **Back** returns to that instrument with its measurements intact.
+
+- Drag to look, use the arrows to turn and tilt, and scroll or press **+** and **−** to zoom. **R** restores the starting aim. **Home** also restores the starting position.
+- Tap visible ground, pick a destination in the north-up inset or steer with **W A S D**. Hold **Shift** for a longer step. The on-screen arrows also work by touch. A tap covers up to 80 m. The walker tests the intervening ground every 25 cm and stops at a mapped footprint, steep step or coverage edge.
+- **M** lifts the view over the current position. Drag to orbit, then choose **Return to eye**. **B** changes the eye from 1.68 m to 6 m above the local ground without changing the walking distance.
+- **1** and **2** compare the building model and its wireframe or switch between relief and imagery. The crater survey adds **3** for laser returns. Press **F** for a viewfinder, **G** for the grid and **Enter** to save a PNG. **H** hides the controls.
+
+The inset follows the walker. The pale line records recent steps. The blue fan shows the viewing direction. The dashed line points to the selected target, even if a wall hides it. Choose **Look at**, tap the orange target or press **V** to face it. Use **Floor plan** or **I** to open the drawing at the same target. At the depot, tap a marked doorway or its **Plan** label to go directly to that floor. Dragging from the door still turns the view. Toggle the inset with **U**.
+
+**Save pin** or **K** writes `viewpoint.geojson`. Its Point is the viewer's position in WGS 84 longitude, latitude order. Use **Open pin** or **O** in the same survey to restore it. A plain GeoJSON point also works. The location must be open ground within the current coverage. The input limit is 16 KiB. The walker samples the surface at that position and ignores any altitude in the point.
+
+| Optional `bloodmagic_view` member | Meaning |
+| --- | --- |
+| `version` | 1 |
+| `bearing_deg`, `pitch_deg` | Clockwise from true north, then up from the horizontal |
+| `horizontal_fov_deg` | Horizontal field of view in degrees |
+| `eye_height_m` | 1.68 or 6 metres above the sampled ground |
+| `layer` | 0 for wire or relief, 1 for model or aerial, 2 for LiDAR where supplied |
+
+All ground views are reconstructions. Seattle uses a level ground plane and illustrative building heights. The depot uses a terrain grid and mapped footprints. The elevation survey has no building collision layer. A clear line in the model says nothing about physical access.
+
+## Plan a virtual hike
+
+[Open Ridgeline](../web_threshold/?site=crater&view=hike) · [Start on foot at 3 km](../web_threshold/?site=crater&view=hike&eye=1&station=3000) · [Check the same station in Trail Survey](../web_trail_inspector/?section=4&distance=3000)
+
+[Play the guided route](../web_threshold/?site=crater&view=hike&play=1) or choose **Play tour** (**T**) in the plan. This 54-second tour starts silently. **M** enables *High Country*. **Space** pauses, the arrows move between chapters and **Enter** hands you the current view. **Escape** restores the prior itinerary. With reduced motion enabled, advance one stop at a time.
+
+Choose **Plan hike** at Mount St. Helens. The orange line follows all 164 vertices of the Forest Service Monitor Ridge section. Station means horizontal distance from its first vertex. The profile and the virtual eye use heights sampled along that line from USGS 3DEP. Ascent is the sum of uphill height changes and depends on the sampling interval. In the browser, press **I** to visit the same station in Trail Survey. **Walk here** opens the matching station on the mountain. These links are available for the bundled line only. The [source notes](../web_threshold/data/README.md#monitor-ridge) describe the four terrain resolutions, aerial mosaic and limits of the laser coverage.
+
+1. Drag the terrain to turn it. Tap the trace or drag the elevation profile to choose a station. Start with the three suggested viewpoints or press **P** to add one. The same control removes a stop within 6 m. A plan holds up to eight stops.
+2. Choose **Walk route** or press **Space**. The eye descends to the surface, follows the line and turns to the saved bearing at the next stop. **Space** pauses. **X** cycles through 1×, 8×, 32× and 80× a simulated pace of 1.4 m/s. With reduced motion enabled, each step goes directly to a stop.
+3. Use **Previous** and **Next** for a direct flight between viewpoints. Try **Page Up** and **Page Down** or the profile to inspect another part of the route. **W** and **S** follow the line in either direction. **A** and **D** turn the head. Drag to look freely and press **R** to face the route again.
+4. Compare **Relief**, **Aerial** and **LiDAR** at the same position. Choose **Compare** or **C** and drag the divider. The bracket keys move it in steps. Press **C** again to close it. The laser sample covers part of the rim. Press **F** to compose a picture. **Save PNG** captures the view without the grid or controls. A picture taken within 4 m of a stop updates its aim, field of view and layer.
+5. Return to **Plan** with **M**. **Save plan** or **K** writes `ridgeline.geojson`. **Open route** or **O** reopens it. The file keeps the original longitude and latitude pairs as a GeoJSON LineString. A foreign member named `bloodmagic_photo_plan` records the station and the camera settings at each stop. Pictures are separate files.
+
+**Highest grade** or **V** centres the steepest uphill interval in this section. Grade is the height change divided by horizontal distance, expressed as a percentage. The profile uses a moving window of 100 m, shortened for a route under 100 m. On this terrain sample, the interval roughly 1.64 to 1.74 km from the start rises 59.7 m. The whole section is 3.57 km long. These are model readings along the supplied line.
+
+On a phone, tap **Grade** below the profile to find the same climb. **Compare** stays beside the terrain layers on both **Plan** and **On foot**. Drag its white handle to reveal the other layer without moving the viewpoint. On the bundled plan, **Survey** opens Trail Survey at the current station.
+
+While on foot, press **N** to toggle summit labels. Select a label to look at that summit. **L** changes the simulated light. **B** raises the viewpoint to 6 m and back. **J** reviews up to three recent frames. **Enter** saves the sheet as a PNG. The itinerary holds viewpoint settings only.
+
+To try your own route, open one continuous GPX segment or GeoJSON line entirely inside this terrain sample. Use at most 16 MiB, 30,000 points and 60 km. The studio resamples heights from its terrain, keeps distinct segments separate and leaves the previous plan in place if it cannot load the new one. **Restore** reopens the bundled line. For other regions or multiple sections, use [Trail Survey](workspace.md#follow-a-trail).
+
+Use this as a virtual study only. The images were acquired from above, on different dates. The surface, lighting and view from the ground cannot establish current conditions or a safe route.
+
+### Use the walking camera in Blood
+
+`bm_scale_motion.Footpath` takes local east, north and height in metres. Supply a parallel array of increasing stations starting at zero to preserve the distance scale of a geospatial line. The foot stays on the measured segment while a longer chord smooths the direction of view. `Stride` samples an eased walk at any elapsed time, including in reverse.
+
+```blood
+fn walking_eye(points:[bm_scale_motion.Place],seconds:f64) -> Option<bm_scale_motion.Perspective> {
+    let path=bm_scale_motion.Footpath.open(points)?
+    let leg=bm_scale_motion.Stride.between(0.0,path.length(),1.4)?
+    path.eye(leg.at(seconds),1.68,12.0)
+}
+```
+
+Call `path.pick(x,y,radius)` to find the nearest station in the map plane. At a crossing, pass the current station as the fourth argument to prefer the nearer visit. `Perspective.glide` interpolates the shortest turn, eye position, pitch and focal length between two free views. Resample the footpoint from the path for each frame when following ground.
 
 ## Carry a target across scales
 
@@ -149,6 +212,12 @@ Tap the terrain in the viewfinder. The camera slews until the spot reaches the c
 In the [lifted view](../web_threshold/?site=crater&view=sightline&profile=1), choose **Hold line** or press **C**. Tap a second ridge or drag the profile. Choose **Swap** or press **C** again to alternate between the two rays. Opening another saved line from the same mount also holds the previous measurement. A cyan trace fades from the old crossing while the camera stays in view. The orange ray, profile and exports refer to the selected measurement throughout the move.
 
 Choose **Release line** while looking at the held position to unpin it. **Reset** or **0** clears the pair and restores the viewing angle. Returning to the assembly also clears it. **Space** still starts a scan, and reduced motion switches directly between the two measurements.
+
+### Share a camera review
+
+With the sightline raised, choose **Review** or press **J**. The sheet pairs the selected direction with the held one, when available. Both originate at the same mount. Read the distance to the first terrain crossing for each aim. A blocked line reaches the surface before its intended mark. Each reading describes only one ray through the elevation model. Buildings, vegetation, weather and the rest of the field of view need separate checks.
+
+Choose **Save PNG** or press **Enter** for `sightline-review.png`. **Escape** returns to the live view. **G** exports the selected sightline as GeoJSON so a teammate can reopen its geometry.
 
 ### Project an image onto terrain
 
@@ -272,9 +341,9 @@ blood build threshold.main --release --opt 3 -o /tmp/threshold
 /tmp/threshold --tour --profile --fps 20 --count 881 --width 1280 --height 720 > tour.csv
 ```
 
-Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, both scores, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater`, `film` or `sightline`. The last two start directly in the Grand Canyon and Mount St. Helens films.
+Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, three scores, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater`, `hike`, `film` or `sightline`. The last two start directly in the Grand Canyon and Mount St. Helens films.
 
-`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score as a 24-bit stereo WAV. The player decodes the selected 16-bit FLAC ([South Rim](../web_threshold/data/south-rim.flac) or [Snowline](../web_threshold/data/snowline.flac)) with `bm_audio_io` in short blocks. Playback follows the 48 kHz device clock. When the shared loader provides an audio thread, `bm_threshold.ScoreQueue` holds up to one second of decoded stereo ahead of the picture in a 256 KiB ring. It discards the queue on pause and seek. The standard block mixer also works if the audio thread cannot start. If a device or music file is unavailable, the film continues silently. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. The scripted film uses full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
+`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score as a 24-bit stereo WAV. The player decodes the selected 16-bit FLAC ([South Rim](../web_threshold/data/south-rim.flac), [Snowline](../web_threshold/data/snowline.flac) or [High Country](../web_threshold/data/high-country.flac)) with `bm_audio_io` in short blocks. Playback follows the 48 kHz device clock. When the shared loader provides an audio thread, `bm_threshold.ScoreQueue` holds up to one second of decoded stereo ahead of the picture in a 256 KiB ring. It discards the queue on pause and seek. The standard block mixer also works if the audio thread cannot start. If a device or music file is unavailable, the film continues silently. `--tour` uses the interactive camera. For a shorter study try `--study door` or `--study camera`. Use `--study hike` for Ridgeline and `--study hike --score` for its music. The scripted film uses full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
 
 ## Record an interactive take
 
