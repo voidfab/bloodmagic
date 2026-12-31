@@ -1492,6 +1492,11 @@ int32_t bm_device_new_texture_3d(
         bm_set_error("mip_levels out of range for 3D texture dimensions");
         return BM_ERR_RANGE;
     }
+    // Metal ends the program for a 3D texture that holds depth.
+    if (format == BM_FORMAT_DEPTH32_FLOAT) {
+        bm_set_error("a 3D texture cannot hold depth");
+        return BM_ERR_RANGE;
+    }
     MTLPixelFormat pf;
     if (!bm_pixel_format_from_code(format, &pf)) {
         bm_set_error("unsupported texture format");
