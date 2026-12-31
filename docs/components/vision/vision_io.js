@@ -173,6 +173,14 @@ export class CameraFeed {
     }
   }
 
+  // "live", "lost" when the camera is gone, "silent" while it sends no pictures, or "off".
+  get state() {
+    if (!this.active) return "off";
+    const track = this.stream?.getVideoTracks?.()[0];
+    if (!track) return "live";
+    return track.readyState === "ended" ? "lost" : track.muted ? "silent" : "live";
+  }
+
   async toggle() {
     if (this.active || this.stream) {
       if (this.stream && typeof this.stream.getTracks === "function") {
@@ -229,7 +237,8 @@ export class CameraFeed {
   }
 
   grabFrame() {
-    if (!this.active || !this.video || !this.ctx || !this.canvas) return null;
+    // A camera that is gone gives black. The last true picture stays instead.
+    if (this.state !== "live" || !this.video || !this.ctx || !this.canvas) return null;
     const vw = this.video.videoWidth || 0;
     const vh = this.video.videoHeight || 0;
     if (this.video.readyState < 2 || vw <= 0 || vh <= 0) return null;

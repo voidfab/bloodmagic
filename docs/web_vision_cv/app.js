@@ -99,6 +99,24 @@ const ui = typeof StudioUI !== "undefined" ? StudioUI : {
 };
 
 const cameraFeed = new CameraFeed();
+let cameraState = "off";
+const CAMERA_STAMP = { live: ["LIVE CAMERA", "live"], silent: ["NO PICTURE", "warn"], lost: ["CAMERA LOST", "fault"] };
+
+// What the pictures of the camera are at this moment. An old one says how old it is.
+function cameraLine(task) {
+  if (cameraState === "live") return `${camFrame ? `${camFrame.width}×${camFrame.height}` : "Connecting…"} · ${task}`;
+  const age = camFrame ? `${Math.floor((performance.now() - camFrame.at) / 1000)} s ago` : "";
+  return cameraState === "lost" ? `Lost ${age} · Press Camera to retry` : age ? `Last picture ${age}` : "No picture yet";
+}
+
+function grabCamera() {
+  const now = cameraFeed.state;
+  if (now === "lost" && cameraState !== "lost") notice("The camera is gone. The charts keep its last picture.", 6000);
+  cameraState = now;
+  const grabbed = cameraFeed.grabFrame();
+  if (grabbed) camFrame = Object.assign(grabbed, { at: performance.now() });
+  return Boolean(grabbed);
+}
 
 let wasm = null;
 let memory = null;
@@ -202,7 +220,7 @@ function buildState() {
     imports: importCount,
     exports: exportCount,
     wasm_bytes: wasmBytes,
-    source: cameraFeed.active ? "camera" : localImage ? localImage.name : "synthetic",
+    source: cameraFeed.active ? (cameraState === "live" ? "camera" : `camera ${cameraState}`) : localImage ? localImage.name : "synthetic",
     wipeX: +wipeX.toFixed(3),
     loupeZoom: +loupeZoom.toFixed(1),
     edtIsoScale: +edtIsoScale.toFixed(1),
@@ -517,7 +535,7 @@ function syncUi() {
   const camBtn = $("camera");
   if (camBtn) {
     camBtn.setAttribute("aria-pressed", String(cameraFeed.active));
-    camBtn.title = cameraFeed.active ? "Stop live camera (C)" : "Toggle live camera (C)";
+    camBtn.title = cameraFeed.active && cameraState === "lost" ? "Try the camera again (C)" : cameraFeed.active ? "Stop live camera (C)" : "Toggle live camera (C)";
   }
   const presetSel = $("preset");
   if (presetSel) {
@@ -588,13 +606,13 @@ function syncUi() {
     if (eyebrow) eyebrow.textContent = "01 / CANNY HYSTERESIS · HARRIS · FAST-9";
     if (metric) metric.textContent = `${edgeCount} EDGES`;
     if (stamp) {
-      if (cameraFeed.active) { stamp.textContent = "LIVE CAMERA"; stamp.dataset.tone = "live"; }
+      if (cameraFeed.active) [stamp.textContent, stamp.dataset.tone] = CAMERA_STAMP[cameraState] || CAMERA_STAMP.live;
       else if (localImage) { stamp.textContent = "LOCAL IMAGE"; stamp.dataset.tone = "live"; }
       else { stamp.textContent = "HYSTERESIS OK"; stamp.dataset.tone = "ok"; }
     }
     if (srcLabel) {
       srcLabel.textContent = cameraFeed.active
-        ? `Live Webcam · ${camFrame ? `${camFrame.width}×${camFrame.height}` : "Connecting…"} · Drag A/B Wipe`
+        ? `${cameraState === "live" ? "Live Webcam" : "Webcam"} · ${cameraLine("Drag A/B Wipe")}`
         : localImage
           ? `Local Image · ${localImage.name} (${localImage.width}×${localImage.height}) · Wheel Loupe`
           : `${SCENE_NAMES[u[G.SCENE_PRESET]] || "Checker"} Synthetic Plate · Drag A/B Wipe · Wheel Loupe`;
@@ -683,13 +701,13 @@ function syncUi() {
     if (eyebrow) eyebrow.textContent = "04 / DAVINCI RGB PARADE · HDR TONE MAPPING";
     if (metric) metric.textContent = `ΔE ${ciede.toFixed(2)}`;
     if (stamp) {
-      if (cameraFeed.active) { stamp.textContent = "LIVE CAMERA"; stamp.dataset.tone = "live"; }
+      if (cameraFeed.active) [stamp.textContent, stamp.dataset.tone] = CAMERA_STAMP[cameraState] || CAMERA_STAMP.live;
       else if (localImage) { stamp.textContent = `${TM_SHORT[op]} · IMAGE`; stamp.dataset.tone = "live"; }
       else { stamp.textContent = TM_NAMES[op] || "ACES FILMIC"; stamp.dataset.tone = "ok"; }
     }
     if (srcLabel) {
       srcLabel.textContent = cameraFeed.active
-        ? `Live Camera · ${camFrame ? `${camFrame.width}×${camFrame.height}` : "Connecting…"} · Real-Time RGB Parade & Vectorscope`
+        ? `${cameraState === "live" ? "Live Camera" : "Camera"} · ${cameraLine("Real-Time RGB Parade & Vectorscope")}`
         : localImage
           ? `Local Image · ${localImage.name} (${localImage.width}×${localImage.height}) · Drag Wipe or Tone Curve`
           : `HDR Synthetic Plate · ${TM_NAMES[op]} · Drag A/B Wipe or Tone Curve`;
@@ -748,7 +766,7 @@ function buildEdgesState(exportMode = false) {
       keypoints: [],
       edgeTotal: cachedEdge.edgeTotal,
       meanGrad: cachedEdge.meanGrad,
-      sceneName: cameraFeed.active ? "LIVE CAMERA" : activeMedia.name.slice(0, 18),
+      sceneName: cameraFeed.active ? (cameraState === "live" ? "LIVE CAMERA" : "LAST PICTURE") : activeMedia.name.slice(0, 18),
       loupeZoom,
       scopeData: cachedEdge.scopeData,
       pointer: getActivePointer(exportMode),
@@ -854,7 +872,7 @@ function buildColorHdrState(exportMode = false) {
       wipeX: getActiveWipe(),
       hdr,
       ciedeMean: f[G.HDR_CIEDE_MEAN],
-      sourceName: cameraFeed.active ? "LIVE CAMERA" : activeMedia.name,
+      sourceName: cameraFeed.active ? (cameraState === "live" ? "LIVE CAMERA" : "LAST PICTURE") : activeMedia.name,
       loupeZoom,
       pointer: getActivePointer(exportMode),
     };
@@ -922,9 +940,7 @@ function tick(ts) {
     const u = gU32();
     const running = !reducedMotion && u[G.RUN] !== 0;
     if (cameraFeed.active) {
-      const grabbed = cameraFeed.grabFrame();
-      if (grabbed) {
-        camFrame = grabbed;
+      if (grabCamera()) {
         cachedGrade.key = "";
         cachedEdge.key = "";
       }
@@ -1297,6 +1313,8 @@ async function openLocalImage(file) {
 }
 
 async function toggleLiveCamera() {
+  // A camera that is gone is asked for again. Any other one is stopped.
+  if (cameraFeed.state === "lost") await cameraFeed.toggle();
   const res = await cameraFeed.toggle();
   if (!res.ok) {
     notice(res.reason || "Camera access denied or unavailable.");
@@ -1305,7 +1323,8 @@ async function toggleLiveCamera() {
   }
   if (res.active) {
     localImage = null;
-    camFrame = cameraFeed.grabFrame();
+    camFrame = null;
+    grabCamera();
     cachedGrade.key = "";
     cachedEdge.key = "";
     if (currentMode !== 0 && currentMode !== 3) setMode(3);
