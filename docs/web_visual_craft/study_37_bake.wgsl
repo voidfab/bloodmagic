@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Study 37: the rock. Neither the canyon, the camera nor the eye moves, so the rock is marched once,
-// four rays to a pixel, and the study only lights it. cs_flat makes a rough picture of it for the
-// first frame and cs_bake replaces that in bands, one to a frame. Every value is multiplied by the cover.
+// four rays to a pixel, and the study only lights it. cs_flat makes a rough picture of it before the
+// first frame and cs_bake replaces that, both in bands, one to a frame. Every value is multiplied by the cover.
 
 @group(0) @binding(0) var tile: sampler;
 @group(0) @binding(1) var noise: texture_3d<f32>;
@@ -59,10 +59,12 @@ var<workgroup> corners: array<Corner, 4>;
 
 // One ray to each corner of a tile of 8 by 8 pixels, without shadows, and a smooth blend between them.
 @compute @workgroup_size(8, 8)
-fn cs_flat(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) at: vec3<u32>,
+fn cs_flat(@builtin(global_invocation_id) here: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>,
   @builtin(local_invocation_id) local: vec3<u32>, @builtin(local_invocation_index) n: u32) {
+  let id = vec2<u32>(here.x, here.y + band.x);
+  let at = vec2<u32>(group.x, group.y + band.x / 8u);
   if (n < 4u) {
-    let rd = ray(vec2<f32>(at.xy + vec2<u32>(n & 1u, n >> 1u)) * 8.0);
+    let rd = ray(vec2<f32>(at + vec2<u32>(n & 1u, n >> 1u)) * 8.0);
     let hit = march(rd);
     var c = Corner(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
     if (hit > 0.0) {
@@ -80,9 +82,9 @@ fn cs_flat(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
   let size = textureDimensions(out_day);
   if (id.x >= size.x || id.y >= size.y) { return; }
   let f = (vec2<f32>(local.xy) + 0.5) / 8.0;
-  textureStore(out_day, id.xy, mix(mix(corners[0].day_, corners[1].day_, f.x), mix(corners[2].day_, corners[3].day_, f.x), f.y));
-  textureStore(out_stone, id.xy, mix(mix(corners[0].stone_, corners[1].stone_, f.x), mix(corners[2].stone_, corners[3].stone_, f.x), f.y));
-  textureStore(out_shape, id.xy, mix(mix(corners[0].shape, corners[1].shape, f.x), mix(corners[2].shape, corners[3].shape, f.x), f.y));
+  textureStore(out_day, id, mix(mix(corners[0].day_, corners[1].day_, f.x), mix(corners[2].day_, corners[3].day_, f.x), f.y));
+  textureStore(out_stone, id, mix(mix(corners[0].stone_, corners[1].stone_, f.x), mix(corners[2].stone_, corners[3].stone_, f.x), f.y));
+  textureStore(out_shape, id, mix(mix(corners[0].shape, corners[1].shape, f.x), mix(corners[2].shape, corners[3].shape, f.x), f.y));
 }
 
 @compute @workgroup_size(8, 8)
