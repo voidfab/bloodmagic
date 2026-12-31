@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: MIT
+namespace bm_fit
+
+@derive(Copy)
+pub struct FittedMode {
+    pub hz: f64
+    pub level_db: f64
+    pub ring_s: f64
+    pub prom_db: f64
+}
+
+pub struct NoiseFit {
+    pub low_hz: f64
+    pub high_hz: f64
+    pub level_db: f64
+    pub width_pct: f64
+    pub sway_db: f64
+    pub pace_hz: f64
+    pub active: bool
+}
+
+pub struct EnvelopeFit {
+    pub duration_s: f64
+    pub peak_at_s: f64
+    pub attack_ms: f64
+    pub decay_t20_s: f64
+    pub percussive: bool
+    pub curve: Vec<(f64, f64)>
+}
+
+pub struct RangeError {
+    pub name: str
+    pub diff_db: f64
+}
+
+pub struct FitReport {
+    pub name: str
+    pub ref_name: str
+    pub envelope: EnvelopeFit
+    pub modes: Vec<FittedMode>
+    pub noise: NoiseFit
+    pub settings_text: str
+    pub blood_code: str
+    pub synth_sound: bm_sound_look.Sound
+    pub texture_diff: TextureDiff
+    pub range_errors: Vec<RangeError>
+    pub attack_err_ms: f64
+    pub t20_err_s: f64
+    pub together_err: f64
+    pub ears_err: f64
+}
+
+fn sanitize_ident(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for b in bs {
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        out.push(if ok { std.text.ascii_lower(b) } else { 95u8 })
+    }
+    let s = std.text.from_utf8(out) ?? "sound_fit"
+    if s.len == 0u64 { return "sound_fit" }
+    let b0 = std.bytes.of_str(s)[0]
+    if b0 >= 48u8 && b0 <= 57u8 { "s_${s}" } else { s }
+}
+
+fn measure_envelope(m: [f64], rate: f64) -> EnvelopeFit {
+    let dur = m.len.to_f64() / rate
+    let hop = std.num.max(1u64, (0.01 * rate).round().to_u64()) // 10 ms
+    let win = std.num.max(hop, (0.02 * rate).round().to_u64())
+    let nf = if m.len >= win { (m.len - win) / hop + 1u64 } else { 1u64 }
+    let env_db: Vec<f64> = Vec.with_capacity(nf)
+    let (pk_i, pk_db) = (0u64, -180.0f64)
+    for k in 0u64..nf {
+        let s0 = k * hop
+        let s1 = std.num.min(m.len, s0 + win)
+        let p = 0.0f64
+        for i in s0..s1 { p += m[i] * m[i] }
+        let d = db10(p / std.num.max(1u64, s1 - s0).to_f64())
+        env_db.push(d)
+        if d > pk_db { pk_db = d; pk_i = k }
+    }
+    let peak_at_s = pk_i.to_f64() * 0.01
+    // Attack: last frame before peak that is <= pk_db - 20 dB
+    let att_i = pk_i
+    while att_i > 0u64 && env_db[att_i] > pk_db - 20.0 { att_i -= 1u64 }
+    let attack_ms = std.f64.max(2.0, (pk_i - att_i).to_f64() * 10.0)
+    // Decay t20: first frame after peak <= pk_db - 20 dB
+    let dec_i = pk_i
+    let fell20 = false
+    while dec_i + 1u64 < nf {
+        dec_i += 1u64
+        if env_db[dec_i] <= pk_db - 20.0 { fell20 = true; break }
+    }
+    let decay_t20_s = if fell20 { std.f64.max(0.02, (dec_i - pk_i).to_f64() * 0.01) } else { std.f64.max(0.2, dur - peak_at_s) }
+    // Steep rise within 30 ms and noticeable fall -> percussive
+    let rise_30 = if pk_i >= 3u64 { pk_db - env_db[pk_i - 3u64] } else { pk_db - env_db[0] }
+    let tail_start = std.num.min(nf - 1u64, pk_i + (nf - pk_i) * 3u64 / 4u64)
+    let tail_db = median_vec(env_db[tail_start..nf])
+    let percussive = rise_30 >= 9.0 && (pk_db - tail_db) >= 12.0 && attack_ms <= 80.0
+    // Sample 8-point curve (normalized relative to pk_db, clamped to [-60, 0])
+    let curve: Vec<(f64, f64)> = []
+    let pts = 8u64
+    for i in 0u64..pts {
+        let t = dur * i.to_f64() / (pts - 1u64).to_f64()
+        let fi = std.num.min(nf - 1u64, (t / 0.01).round().to_u64())
+        let rel = std.f64.clamp(env_db[fi] - pk_db, -60.0, 0.0)
+        curve.push((t, rel))
+    }
+    EnvelopeFit { duration_s: dur, peak_at_s, attack_ms, decay_t20_s, percussive, curve }
+}
+
+fn fft_power(seg: [f64], nfft: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(nfft / 2u64, 1.0e-18f64)
+    let .Some(plan) = bm_audio_dsp_pro.FftPlan.new(nfft) else { return out }
+    let re: Vec<f64> = Vec.filled(nfft, 0.0f64)
+    let im: Vec<f64> = Vec.filled(nfft, 0.0f64)
+    let L = std.num.min(nfft, seg.len)
+    for i in 0u64..L {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / L.to_f64())
+        re[i] = seg[i] * w
+    }
+    let _ = plan.run(mut re[0u64..nfft], mut im[0u64..nfft], false)
+    let scale = 1.0 / (L.to_f64() * L.to_f64() + 1.0)
+    for k in 0u64..nfft / 2u64 {
+        out[k] = (re[k] * re[k] + im[k] * im[k]) * scale + 1.0e-18
+    }
+    move out
+}
+
+fn extract_modes(m: [f64], rate: f64, env: EnvelopeFit) -> Vec<FittedMode> {
+    let nfft = 16384u64
+    let bin_hz = rate / nfft.to_f64()
+    // Analyze early ring (just after peak) and late ring to measure per-mode decay!
+    let p_samp = (env.peak_at_s * rate).to_u64()
+    let early_off = if env.percussive { std.num.min(m.len - std.num.min(m.len, 2048u64), p_samp + (0.025 * rate).to_u64()) } else { 0u64 }
+    let early_len = std.num.min(nfft, m.len - early_off)
+    let p_early = fft_power(m[early_off..early_off + early_len], nfft)
+    let dt_s = std.f64.clamp(0.45 * env.decay_t20_s, 0.08, 0.65)
+    let late_off = std.num.min(m.len - std.num.min(m.len, 2048u64), early_off + (dt_s * rate).to_u64())
+    let late_len = std.num.min(nfft, m.len - late_off)
+    let p_late = fft_power(m[late_off..late_off + late_len], nfft)
+    let p_db: Vec<f64> = Vec.with_capacity(nfft / 2u64)
+    for k in 0u64..nfft / 2u64 { p_db.push(db10(p_early[k])) }
+    let min_k = std.num.max(12u64, (55.0 / bin_hz).floor().to_u64())
+    let max_k = std.num.min(nfft / 2u64 - 30u64, (9500.0 / bin_hz).ceil().to_u64())
+    let cands: Vec<FittedMode> = []
+    for k in min_k..max_k {
+        let v = p_db[k]
+        if v <= p_db[k - 1u64] || v < p_db[k + 1u64] { continue }
+        let d = std.num.min(28u64, std.num.max(8u64, k / 18u64))
+        let neigh: Vec<f64> = []
+        for j in k - d..=k + d { if j + 3u64 < k || j > k + 3u64 { neigh.push(p_db[j]) } }
+        let prom = v - median_vec(neigh[..])
+        if prom < 8.5 { continue }
+        // Parabolic peak frequency
+        let (a, b, c) = (p_db[k - 1u64], v, p_db[k + 1u64])
+        let denom = a - 2.0 * b + c
+        let delta = if denom < -1.0e-9 { std.f64.clamp(0.5 * (a - c) / denom, -0.5, 0.5) } else { 0.0 }
+        let hz = (k.to_f64() + delta) * bin_hz
+        // Per-mode decay rate from early vs late power (max in ±2 bins)
+        let l_pk = std.f64.max(p_late[k - 1u64], std.f64.max(p_late[k], p_late[k + 1u64]))
+        let drop_db = v - db10(l_pk)
+        let ring_s = if drop_db > 1.5 && late_off > early_off {
+            std.f64.clamp(60.0 * ((late_off - early_off).to_f64() / rate) / drop_db, 0.06, 12.0)
+        } else {
+            std.f64.clamp(env.decay_t20_s * 3.0, 0.15, 8.0)
+        }
+        cands.push(FittedMode { hz, level_db: v, ring_s, prom_db: prom })
+    }
+    cands.sort_by(|a, b| cmp_f64(b.level_db, a.level_db))
+    // Non-maximum suppression within 4% frequency spacing; keep up to 8 strongest within 30 dB of top
+    let out: Vec<FittedMode> = []
+    let top_db = if cands.len() > 0u64 { cands[0].level_db } else { 0.0 }
+    for c in cands {
+        if c.level_db < top_db - 28.0 { break }
+        let clash = false
+        for o in out { if std.f64.abs(o.hz - c.hz) < 0.045 * o.hz { clash = true; break } }
+        if !clash {
+            out.push(FittedMode { hz: c.hz, level_db: c.level_db - top_db, ring_s: c.ring_s, prom_db: c.prom_db })
+            if out.len() >= 8u64 { break }
+        }
+    }
+    out.sort_by(|a, b| cmp_f64(a.hz, b.hz))
+    move out
+}
+
+fn extract_noise(s: bm_sound_look.Sound, stats: TextureStats) -> NoiseFit {
+    // Find -10 dB edges across the 24-band spectrum
+    let nb = stats.band_db.len()
+    let (lo_i, hi_i) = (0u64, nb - 1u64)
+    let found = false
+    for b in 0u64..nb {
+        if stats.band_db[b] >= -12.0 {
+            if !found { lo_i = b; found = true }
+            hi_i = b
+        }
+    }
+    let low_hz = std.f64.clamp(stats.band_hz[lo_i] * 0.85, 30.0, 12000.0)
+    let high_hz = std.f64.clamp(stats.band_hz[hi_i] * 1.18, low_hz * 1.25, 16000.0)
+    // Stereo side share (0..50%)
+    let (all_p, side_p) = (1.0e-18f64, 0.0f64)
+    for i in 0u64..s.frames() {
+        let (l, r) = (s.left[i].to_f64(), s.right[i].to_f64())
+        all_p += 0.5 * (l * l + r * r)
+        side_p += 0.25 * (l - r) * (l - r)
+    }
+    let width_pct = std.f64.clamp(100.0 * side_p / all_p, 0.0, 50.0)
+    // Slow sway (p90 - p10 of 0.3 s level) & pace
+    let m = mono_of(s)
+    let step = std.num.max(1u64, (0.3 * s.rate).round().to_u64())
+    let levs: Vec<f64> = []
+    let i = 0u64
+    while i + step <= m.len() {
+        let p = 0.0f64
+        for k in i..i + step { p += m[k] * m[k] }
+        levs.push(db10(p / step.to_f64()))
+        i += step
+    }
+    let sway_db = if levs.len() >= 4u64 {
+        std.f64.clamp(percentile_vec(levs[..], 0.9) - percentile_vec(levs[..], 0.1), 0.0, 18.0)
+    } else {
+        0.0
+    }
+    let peaks = 0u64
+    for k in 1u64..std.num.max(1u64, levs.len()) - 1u64 {
+        if levs[k] > levs[k - 1u64] + 1.0 && levs[k] >= levs[k + 1u64] + 1.0 { peaks += 1u64 }
+    }
+    let pace_hz = std.f64.clamp(if peaks > 0u64 { peaks.to_f64() / std.f64.max(0.5, s.seconds()) } else { 0.8 }, 0.15, 12.0)
+    // Relative noise floor level vs modes
+    let level_db = if stats.max_tone_prom > 24.0 { -16.0 } else if stats.max_tone_prom > 14.0 { -10.0 } else { -4.0 }
+    NoiseFit { low_hz, high_hz, level_db, width_pct, sway_db, pace_hz, active: true }
+}
+
+fn build_settings_text(env: EnvelopeFit, modes: [FittedMode], noise: NoiseFit, peak_db: f64) -> str {
+    let len_s = std.f64.clamp(env.duration_s, 0.25, 30.0)
+    let pk = std.f64.clamp(peak_db, -36.0, -1.5)
+    let out = "length ${bm_sound_look.fixed(len_s, 2u32)}\npeak ${bm_sound_look.fixed(pk, 1u32)}\n"
+    if modes.len > 0u64 {
+        if env.percussive || modes.len >= 3u64 {
+            let rings_s = ""
+            let decay_s = ""
+            for i in 0u64..modes.len {
+                let md = modes[i]
+                let r_pair = "${bm_sound_look.fixed(md.hz, 1u32)}:${bm_sound_look.fixed(md.level_db, 1u32)}"
+                let d_pair = "${bm_sound_look.fixed(md.hz, 1u32)}:${bm_sound_look.fixed(md.ring_s, 2u32)}"
+                rings_s = if i == 0u64 { r_pair } else { "${rings_s} ${r_pair}" }
+                decay_s = if i == 0u64 { d_pair } else { "${decay_s} ${d_pair}" }
+            }
+            let hit_t = std.f64.clamp(env.peak_at_s, 0.0, len_s - 0.05)
+            out = "${out}\nstruck modes\n  hits ${bm_sound_look.fixed(hit_t, 3u32)}:-6\n  rings ${rings_s}\n  decay ${decay_s}\n  hard 75\n"
+        } else {
+            let f0 = modes[0].hz
+            let lvl = ""
+            for i in 0u64..env.curve.len() {
+                let pt = env.curve[i]
+                let s = "${bm_sound_look.fixed(pt.0, 2u32)}:${bm_sound_look.fixed(pt.1 - 6.0, 1u32)}"
+                lvl = if i == 0u64 { s } else { "${lvl} ${s}" }
+            }
+            out = "${out}\nvoices tone\n  pitch ${bm_sound_look.fixed(f0, 1u32)}\n  level ${lvl}\n  count 5\n  cents 6\n"
+        }
+    }
+    if noise.active {
+        let lvl = ""
+        for i in 0u64..env.curve.len() {
+            let pt = env.curve[i]
+            let s = "${bm_sound_look.fixed(pt.0, 2u32)}:${bm_sound_look.fixed(std.f64.max(-90.0, pt.1 + noise.level_db), 1u32)}"
+            lvl = if i == 0u64 { s } else { "${lvl} ${s}" }
+        }
+        out = "${out}\nnoise bed\n  level ${lvl}\n  low ${bm_sound_look.fixed(noise.low_hz, 0u32)}\n  high ${bm_sound_look.fixed(noise.high_hz, 0u32)}\n  width ${bm_sound_look.fixed(noise.width_pct, 0u32)}\n  sway ${bm_sound_look.fixed(noise.sway_db, 1u32)}\n  pace ${bm_sound_look.fixed(noise.pace_hz, 2u32)}\n"
+    }
+    out
+}
+
+fn build_blood_code(name: str, env: EnvelopeFit, modes: [FittedMode], noise: NoiseFit, settings_text: str) -> str {
+    let id = sanitize_ident(name)
+    let f0 = if modes.len > 0u64 { modes[0].hz } else { 220.0 }
+    let out = "// Generated by bm_fit (settings fitted to a reference recording)\nnamespace ${id}_fit\n\n"
+    out = "${out}pub const BASE_HZ: f64 = ${bm_sound_look.fixed(f0, 2u32)}\n"
+    out = "${out}pub const NOISE_LOW_HZ: f64 = ${bm_sound_look.fixed(noise.low_hz, 1u32)}\n"
+    out = "${out}pub const NOISE_HIGH_HZ: f64 = ${bm_sound_look.fixed(noise.high_hz, 1u32)}\n"
+    out = "${out}pub const ATTACK_MS: f64 = ${bm_sound_look.fixed(env.attack_ms, 1u32)}\n"
+    out = "${out}pub const DECAY_T20_S: f64 = ${bm_sound_look.fixed(env.decay_t20_s, 3u32)}\n\n"
+    out = "${out}pub fn ${id}_modes() -> Vec<bm_synth_dsp.Mode> {\n    [\n"
+    for md in modes {
+        let ratio = md.hz / f0
+        let gain = std.f64.pow(10.0, md.level_db / 20.0)
+        out = "${out}        bm_synth_dsp.Mode { ratio: ${bm_sound_look.fixed(ratio, 4u32)}, gain: ${bm_sound_look.fixed(gain, 4u32)}, ring: ${bm_sound_look.fixed(md.ring_s, 3u32)} },\n"
+    }
+    out = "${out}    ]\n}\n\n"
+    out = "${out}pub fn ${id}_settings() -> str {\n    \"${json_escape(settings_text)}\"\n}\n"
+    out
+}
+
+pub fn fit_clip(ref_clip: Clip, name: str) -> FitReport fails { Wrong } {
+    let (ref_stats, _, _) = measure_texture(ref_clip.sound)
+    let m = mono_of(ref_clip.sound)
+    let env = measure_envelope(m[..], ref_clip.sound.rate)
+    let modes = extract_modes(m[..], ref_clip.sound.rate, env)
+    let noise = extract_noise(ref_clip.sound, ref_stats)
+    let settings_text = build_settings_text(env, modes[..], noise, ref_stats.peak_db)
+    let parsed = try { bm_sound_maker.parse(settings_text)? } catch { e => {
+        fail Wrong { why: "generated settings failed parse (line ${e.line}): ${e.why}" }
+    } }
+    let made = try { parsed.play("${sanitize_ident(name)}_fit")? } catch { e => {
+        fail Wrong { why: "generated settings failed synthesis: ${e.why}" }
+    } }
+    let (synth_stats, _, _) = measure_texture(made.sound)
+    let sm = mono_of(made.sound)
+    let synth_env = measure_envelope(sm[..], made.sound.rate)
+    let tdiff = compare_texture(ref_clip.sound.name, ref_stats.clone(), synth_stats.clone())
+    // Part-by-part 7-range spectral error
+    let b_ref = ref_clip.sound.balance(0.0, ref_clip.sound.seconds())
+    let b_syn = made.sound.balance(0.0, made.sound.seconds())
+    let range_errors: Vec<RangeError> = []
+    for k in 0u64..bm_sound_look.RANGES.len {
+        let d = db10(b_syn[k]) - db10(b_ref[k])
+        range_errors.push(RangeError { name: bm_sound_look.RANGES[k].0.clone(), diff_db: d })
+    }
+    let blood_code = build_blood_code(name, env, modes[..], noise, settings_text)
+    FitReport {
+        name: sanitize_ident(name)
+        ref_name: ref_clip.sound.name.clone()
+        envelope: env
+        modes
+        noise
+        settings_text
+        blood_code
+        synth_sound: move made.sound
+        texture_diff: tdiff
+        range_errors
+        attack_err_ms: synth_env.attack_ms - env.attack_ms
+        t20_err_s: synth_env.decay_t20_s - env.decay_t20_s
+        together_err: synth_stats.together - ref_stats.together
+        ears_err: synth_stats.ears - ref_stats.ears
+    }
+}
