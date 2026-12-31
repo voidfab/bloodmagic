@@ -382,13 +382,16 @@ function createSpeaker(device, wasm, api, id, send) {
   return { relay, close, get open() { return !closed; } };
 }
 
+// A file the page cannot start without. Its error carries the address.
+const need = url => read(url).catch(error => { error.file = url; throw error; });
+
 // A page may have several local surfaces. Blood selects one numbered
 // template and supplies its starting query before any assets are fetched.
 // The entry module has no imports and cannot supply HTML or a fetch URL.
 async function selectSurface(canvas, query) {
   const input = encoder.encode(query);
   if (input.length > 4096) throw new Error("View link is too long");
-  const { instance: { exports: api } } = await WebAssembly.instantiate(await read(canvas.dataset.entry));
+  const { instance: { exports: api } } = await WebAssembly.instantiate(await need(canvas.dataset.entry));
   const p = api.blood_alloc(input.length + 4097, 16) >>> 0, out = p + input.length;
   new Uint8Array(api.memory.buffer, p, input.length).set(input);
   const n = api.entry(p, input.length, out, 4097) >>> 0;
@@ -413,7 +416,7 @@ async function run() {
   const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
   if ([...deferred].some(i => i >= 64 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
-  const load = i => i < paths.length ? read(sources[i]) : read(sources[i]).catch(() => empty);
+  const load = i => i < paths.length ? need(sources[i]) : read(sources[i]).catch(() => empty);
   // Start one declared whole file alongside the module for an exact page URL.
   // Blood still requests the slot. A different first view cancels the read.
   const hint = !location.hash && canvas.dataset.prime && JSON.parse(canvas.dataset.prime)[query];
@@ -424,7 +427,7 @@ async function run() {
   }
   let wasm;
   const [{ instance }, ...assets] = await Promise.all([
-    read(canvas.dataset.blood).then(data => WebAssembly.instantiate(wasm = data, {
+    need(canvas.dataset.blood).then(data => WebAssembly.instantiate(wasm = data, {
       env: { blood_present_rgba: present }
     })),
     ...sources.map((_, i) => deferred.has(i) ? empty : load(i))
@@ -1287,4 +1290,28 @@ async function run() {
   });
 }
 
-if (canvas) run().catch(error => { status.textContent = `Unable to open Blood surface. ${error.message}`; });
+// No Blood runs when the start fails, so the page says it here. The styles
+// are set here too because not every page has the shared sheet.
+function failed(error) {
+  console.error(error.file ?? "", error);
+  const add = (parent, name, css, text) => {
+    const e = document.createElement(name);
+    e.style.cssText = css;
+    e.textContent = text;
+    return parent.appendChild(e);
+  };
+  status.hidden = false;
+  status.ariaLive = "off";
+  status.replaceChildren();
+  status.style.cssText = "box-sizing:border-box;padding:0 16px;overflow-wrap:anywhere;text-wrap:balance";
+  const alert = add(status, "span", "display:block", "");
+  alert.role = "alert";
+  add(alert, "span", "display:block", error.file ? "Could not open this page. A file did not arrive." : "Could not open this page.");
+  add(alert, "small", "display:block;margin-top:8px", error.file?.split("/").pop() ?? error.message);
+  // Neither a bad link nor a browser without WebAssembly gets better by itself.
+  if (!globalThis.WebAssembly || /view link/i.test(error.message)) return;
+  add(status, "button", "margin-top:20px;min-height:44px;padding:0 20px;pointer-events:auto;cursor:pointer;" +
+    "font:inherit;background:#11171b;border:1px solid #334047;color:#e6ece8", "Try again").onclick = () => location.reload();
+}
+
+if (canvas) run().catch(failed);
