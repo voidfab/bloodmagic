@@ -8,9 +8,12 @@ namespace bm_ui_cues
 /// release; that belongs to the button.
 pub const SWITCH_PRESS: f64 = 0.2
 const VOICES: u64 = 12u64
+const RINGERS: u64 = 10u64
 /// Steps of a slider come no closer than this many seconds; those between are left out.
 const STEP_GAP: f64 = 0.045
 /// Neighbours that a row passes, and numbers that run up while a button is held.
+/// Stops of a group that follow each other sooner than this are one movement, and not a row of notes.
+const SWEEP: f64 = 0.090
 const PASS_GAP: f64 = 0.070
 /// A held button counts every 110 ms and then every 55. Every second of the fast ones is heard, so the beat stays even.
 const COUNT_GAP: f64 = 0.095
@@ -23,8 +26,18 @@ const RUNS: f64 = 0.250
 /// A release this close to the landing of the same throw is one action with it, and only the landing is heard.
 const ONE_ACTION: f64 = 0.030
 
-pub struct Desk {
+pub struct Desk<B: Bank = InUse> {
     priv voices: Vec<Voice>
+    // What is struck is close and dry, and does not go through the place.
+    priv rings: Vec<Ring>
+    priv bank: B
+    // The second a wait began, its next corner, and the second it ends
+    priv waits: bool = false
+    priv round: f64 = 0.0
+    priv turn: u64 = 0u64
+    priv until: f64 = 1.0e300
+    // dB by which the page asked it to be softer
+    priv hush: f64 = 0.0
     priv place: Place
     priv rate: f64
     // Seconds at the start of the next block
@@ -35,6 +48,8 @@ pub struct Desk {
     priv heard: f64 = 0.0
     priv stepped: f64 = -1.0e9
     priv landed: f64 = -1.0e9
+    priv picked: f64 = -1.0e9
+    priv focused: f64 = -1.0e9
     priv passed: f64 = -1.0e9
     priv counted: f64 = -1.0e9
     priv chosen: f64 = -1.0e9
@@ -44,22 +59,30 @@ pub struct Desk {
 }
 
 /// None for a rate that is out of range.
-pub fn Desk.new(rate: f64) -> Option<Desk> {
+pub fn Desk.new(rate: f64) -> Option<Desk<InUse>> { Desk.with<InUse>(rate) }
+/// With a bank of its own choice, and not the one that all pages have.
+pub fn Desk.with<B: Bank>(rate: f64) -> Option<Desk<B>> {
     if !(rate >= TOUCH_RATES.0 && rate <= TOUCH_RATES.1) { return .None }
+    let .Some(bank) = B.numbered(0u64) else { return .None }
     let voices: Vec<Voice> = Vec.with_capacity(VOICES)
     for _ in 0u64..VOICES { voices.push(Voice.new(rate)) }
-    .Some(Desk { voices: move voices, place: Place.new(rate), rate })
+    let rings: Vec<Ring> = Vec.with_capacity(RINGERS)
+    for _ in 0u64..RINGERS { rings.push(Ring.new(rate)) }
+    .Some(Desk { voices: move voices, rings: move rings, bank: move bank, place: Place.new(rate), rate })
 }
 
 /// It is off until this is called. Off fades within some ms, and what was still to come is dropped.
-pub fn Desk.turn(mut d: Desk, on: bool) { d.on = on }
-pub fn Desk.is_on(d: Desk) -> bool { d.on }
+pub fn Desk.turn<B: Bank>(mut d: Desk<B>, on: bool) { d.on = on }
+/// Which one is played from now on, if its bank holds several. What is heard already goes on, and so does a wait.
+pub fn Desk.use_bank<B: Bank>(mut d: Desk<B>, number: u64) { if B.numbered(number) is .Some(b) { d.bank = b } }
+pub fn Desk.is_on<B: Bank>(d: Desk<B>) -> bool { d.on }
 /// The level of everything, 0 to 1.
-pub fn Desk.level(mut d: Desk, level: f64) { d.level = tw_unit(level, d.level) }
+pub fn Desk.level<B: Bank>(mut d: Desk<B>, level: f64) { d.level = tw_unit(level, d.level) }
 /// How many sounds are heard or wait to be.
-pub fn Desk.busy(d: Desk) -> u64 {
+pub fn Desk.busy<B: Bank>(d: Desk<B>) -> u64 {
     let n = 0u64
     for k in 0u64..VOICES { if d.voices[k].live() { n += 1u64 } }
+    for k in 0u64..RINGERS { if d.rings[k].live() { n += 1u64 } }
     n
 }
 
@@ -68,42 +91,77 @@ pub fn Desk.busy(d: Desk) -> u64 {
 /// same count sounds the same. `mood` is what a toast says once it has settled. False when nothing will be heard: it is off, no
 /// block was filled yet, a step came too soon, or every voice is busy.
 @budget(max_heap_allocs: 0)
-pub fn Desk.play(mut d: Desk, c: bm_motion_choreo.Contact, count: u64 = 0u64, mood: Mood = .Plain) -> bool {
+pub fn Desk.play<B: Bank>(mut d: Desk<B>, c: bm_motion_choreo.Contact, count: u64 = 0u64, mood: Mood = .Plain) -> bool {
     if !d.on || d.now < 0.0 || !std.f64.is_finite(c.at) || c.at > d.now + 5.0 { return false }
     let at = std.f64.max(c.at, d.now)
-    let act = act_of(c)
+    if c.kind == .WaitStart || c.kind == .WaitStop { return d.wait(c.kind == .WaitStart, at, c.strength) }
     // Some are better left silent.
-    if act.meets[0].push == 0.0 { return false }
+    let has = sound_in(d.bank, c, count).1
+    if has is .Quiet { return false }
+    // What is struck has a sharper hit, and one after the other it tires sooner.
+    let sharp = if has is .Struck(_) { 2.0 } else { 0.0f64 }
+    let (told, less) = (c, 0.0f64)
+    // Through a group: some are left out, those that run are softer and lose their note, and the one it stops on is whole.
+    let group = c.kind == .ChoosePoint || (c.choice > 0u64 && (c.kind == .Pick || c.kind == .TabChange))
+    // What is chosen, or the next menu, takes the place of the one that closes.
+    if c.kind == .Pick || c.kind == .MenuOpen { d.drop_near(.MenuClose, at); d.picked = at }
     match c.kind {
-        .Step => { if (at - d.stepped).abs() < STEP_GAP { return false }; d.stepped = at },
-        .LimitLow | .LimitHigh => { d.drop_near(.Step, at); d.drop_near(.Count, at); d.stepped = at; d.counted = at },
-        .Pass => { if (at - d.passed).abs() < PASS_GAP { return false }; d.passed = at },
-        .Drop => { d.drop_near(.Pass, at); d.passed = at },
-        .Count => { if (at - d.counted).abs() < COUNT_GAP { return false }; if at - d.counted < RUNS { act.db -= 5.0 }; d.counted = at },
-        .ChoosePoint => {
-            if (at - d.chosen).abs() < POINT_GAP { d.missed = .Some((c, count)); return false }
-            if at - d.chosen < RUNS { act.db -= 8.0 }
-            d.chosen = at
-            d.missed = .None
+        .MenuClose => { if (at - d.picked).abs() < ONE_ACTION { return false } },
+        .Step => {
+            if (at - d.stepped).abs() < STEP_GAP { return false }
+            if c.choice > 0u64 && at - d.stepped < SWEEP { less = 5.0; told.choice = 0u64 }
+            d.stepped = at
         },
-        .BranchOpen | .BranchClose => { if (at - d.folded).abs() < BRANCH_GAP { return false }; if at - d.folded < RUNS { act.db -= 7.0 }; d.folded = at },
+        .LimitLow | .LimitHigh => { d.drop_near(.Step, at); d.drop_near(.Count, at); d.stepped = at; d.counted = at },
+        .Pass => { if (at - d.passed).abs() < PASS_GAP { return false }; if at - d.passed < RUNS { less = sharp }; d.passed = at },
+        // Someone walks through the page with a key held down.
+        .Focus => { if (at - d.focused).abs() < POINT_GAP { return false }; if at - d.focused < RUNS { less = 3.0 + sharp }; d.focused = at },
+        .Drop => { d.drop_near(.Pass, at); d.passed = at },
+        .Count => { if (at - d.counted).abs() < COUNT_GAP { return false }; if at - d.counted < RUNS { less = 5.0 + sharp }; d.counted = at },
+        .BranchOpen | .BranchClose => { if (at - d.folded).abs() < BRANCH_GAP { return false }; if at - d.folded < RUNS { less = 7.0 + sharp }; d.folded = at },
         // A slide ends when the drawer stops or turns back, and not when it had meant to.
         .DrawerOpen | .DrawerClose | .DrawerEnd => { d.end_slide(at) },
         .Release => { if (at - d.landed).abs() < ONE_ACTION { return false } },
-        .TurnOn | .TurnOff => { d.drop_near(.Release, at); d.landed = at },
+        // What came of it takes the place of the release.
+        .TurnOn | .TurnOff | .Succeed | .Fail | .WorkStart | .Stopped => { d.drop_near(.Release, at); d.landed = at },
         _ => {},
     }
-    let seed = 1000003u64 * (count % 1000000u64) + 7919u64 * kind_number(c.kind)
+    if group {
+        if (at - d.chosen).abs() < POINT_GAP { d.missed = .Some((c, count)); return false }
+        if at - d.chosen < RUNS { less = 8.0; told.choice = 0u64 }
+        d.chosen = at
+        d.missed = .None
+        if c.kind != .ChoosePoint { d.drop_near(.Release, at); d.landed = at }
+    }
+    d.sound(told, count, mood, less)
+}
+
+/// Play what the bank has for a contact, `less` dB softer.
+fn Desk.sound<B: Bank>(mut d: Desk<B>, c: bm_motion_choreo.Contact, count: u64, mood: Mood, less: f64) -> bool {
+    let (kind, answer) = sound_in(d.bank, c, count)
+    let act = match answer {
+        .Struck(hit) => {
+            let s = hit
+            s.db -= less
+            if kind == .ToastSettle && mood != .Plain { s.db -= 7.0; d.say(c, count, mood) }
+            return d.ring(c.kind, s, c.strength, c.at)
+        }
+        .Object(a) => a
+        _ => { return false }
+    }
+    act.db -= less
+    let at = std.f64.max(c.at, d.now)
+    let seed = seed_for(kind, count)
     // What a toast has to say counts, so its landing steps back before it.
-    if c.kind == .ToastSettle && mood != .Plain { act.db -= 7.0 }
+    if kind == .ToastSettle && mood != .Plain { act.db -= 7.0 }
     let played = d.start(c.kind, act, c.strength, seed, c.at)
-    if c.kind == .ToastSettle {
+    if kind == .ToastSettle {
         // What it says is as clear after a soft landing as after a hard one.
         // A warning is the same knock twice, the second a little softer; the others are struck anew each time.
         let alike = mood == .Warning
         for k in 0u64..3u64 { if after_of(mood, k) is .Some((ms, act)) { let _ = d.start(c.kind, act, 0.7 - (if alike { 0.05 * k.to_f64() } else { 0.0 }), seed + 101u64 * (if alike { 1u64 } else { k + 1u64 }), at + 0.001 * ms) } }
     }
-    if c.kind == .Done { if after_of(.Success, 1u64) is .Some((_, note)) {
+    if kind == .Done { if after_of(.Success, 1u64) is .Some((_, note)) {
         let second = note
         second.db -= 7.8
         let _ = d.start(c.kind, second, c.strength, seed + 101u64, at + 0.1)
@@ -111,42 +169,104 @@ pub fn Desk.play(mut d: Desk, c: bm_motion_choreo.Contact, count: u64 = 0u64, mo
     played
 }
 
+/// What a toast has to say, in the words of a bank that strikes: its success, its failure, and for a warning its limit twice.
+fn Desk.say<B: Bank>(mut d: Desk<B>, c: bm_motion_choreo.Contact, count: u64, mood: Mood) {
+    let (word, ms, times) = match mood { .Success => (bm_motion_choreo.Touch.Succeed, 105.0f64, 1u64), .Error => (bm_motion_choreo.Touch.Fail, 105.0f64, 1u64), .Warning => (bm_motion_choreo.Touch.LimitHigh, 130.0f64, 2u64), .Plain => { return } }
+    let told = c
+    told.kind = word
+    told.strength = 0.7
+    for k in 0u64..times { if sound_in(d.bank, told, count).1 is .Struck(s) { let hit = s; if mood == .Warning { hit.db -= 4.0 }; let _ = d.ring(c.kind, hit, 0.7, std.f64.max(c.at, d.now) + 0.001 * (ms + 190.0 * k.to_f64())) } }
+}
+
 fn kind_number(k: bm_motion_choreo.Touch) -> u64 {
     match k { .Press => 0u64, .Release => 1u64, .Cancel => 2u64, .Focus => 3u64, .TurnOn => 4u64, .TurnOff => 5u64, .Step => 6u64, .LimitLow => 7u64, .LimitHigh => 8u64, .ToastIn => 9u64, .ToastSettle => 10u64, .ToastOut => 11u64, .ChoosePoint => 12u64
         .MenuOpen => 13u64, .MenuClose => 14u64, .SubmenuOpen => 15u64, .Over => 16u64, .Pick => 17u64, .TabChange => 18u64, .DialogOpen => 19u64, .DialogClose => 20u64
         .DrawerOpen => 21u64, .DrawerClose => 22u64, .DrawerEnd => 23u64, .Lift => 24u64, .Pass => 25u64, .Drop => 26u64, .BranchOpen => 27u64, .BranchClose => 28u64
-        .Tick => 29u64, .Untick => 30u64, .Count => 31u64, .FieldError => 32u64, .Done => 33u64, .RangeStart => 34u64, .RangeEnd => 35u64 }
+        .Tick => 29u64, .Untick => 30u64, .Count => 31u64, .FieldError => 32u64, .Done => 33u64, .RangeStart => 34u64, .RangeEnd => 35u64
+        .Succeed => 36u64, .Fail => 37u64, .WorkStart => 38u64, .WorkMark => 39u64, .WaitStart => 40u64, .WaitStop => 41u64, .DoneAway => 42u64, .Stopped => 43u64, .Lost => 44u64, .Leap => 45u64 }
 }
 
 /// A walk that stopped on a point that was left out ends with that point, whole. `d.now` is the start of the coming block.
-fn Desk.end_walk(mut d: Desk) {
+fn Desk.end_walk<B: Bank>(mut d: Desk<B>) {
     let .Some((c, count)) = d.missed else { return }
     if d.now < c.at + POINT_GAP { return }
     d.missed = .None
     d.chosen = d.now + TOUCH_LEAD
-    let _ = d.start(c.kind, act_of(c), c.strength, 1000003u64 * (count % 1000000u64) + 7919u64 * kind_number(c.kind), d.chosen)
+    c.at = d.chosen
+    let _ = d.sound(c, count, .Plain, 0.0)
 }
 
 /// End the sounds of one kind whose contact lies within `ONE_ACTION` of a second, if none of them is loud yet.
-fn Desk.drop_near(mut d: Desk, kind: bm_motion_choreo.Touch, at: f64) {
+fn Desk.drop_near<B: Bank>(mut d: Desk<B>, kind: bm_motion_choreo.Touch, at: f64) {
     for k in 0u64..VOICES {
         if !d.voices[k].live() || d.voices[k].kind != kind { continue }
         let to = (TOUCH_LEAD * d.rate + d.voices[k].wait.to_f64() - d.voices[k].step.to_f64()) / d.rate
         // Only what has not been heard can be taken back without a click.
         if to > 0.0 && (d.now + to - at).abs() < ONE_ACTION { d.voices[k].ends = 0u64 }
     }
+    for k in 0u64..RINGERS {
+        if !d.rings[k].live() || d.rings[k].kind != kind { continue }
+        // A struck one begins with its hit, so it can be taken back until its first sample.
+        if d.rings[k].step == 0u64 && (d.now + d.rings[k].wait.to_f64() / d.rate - at).abs() < ONE_ACTION { d.rings[k].ends = 0u64 }
+    }
+}
+
+/// Play what is struck. False if all are busy.
+fn Desk.ring<B: Bank>(mut d: Desk<B>, kind: bm_motion_choreo.Touch, s: Strike, strength: f64, at: f64) -> bool {
+    let (free, most) = (RINGERS, 0.5f64)
+    for k in 0u64..RINGERS {
+        if !d.rings[k].live() { free = k; break }
+        let done = d.rings[k].step.to_f64() / d.rings[k].ends.to_f64()
+        if done > most { free = k; most = done }
+    }
+    if free == RINGERS { return false }
+    d.rings[free].start(kind, s, strength, (std.f64.max(at - 0.0003 - d.now, 0.0) * d.rate + 0.5).to_u64())
+    if kind == .WaitStart && d.until < 1.0e300 { d.rings[free].let_go((d.until - d.now) * d.rate - d.rings[free].wait.to_f64()) }
+    true
+}
+
+/// Begin to wait at a second, or stop. Asked to begin while it waits, it goes on.
+fn Desk.wait<B: Bank>(mut d: Desk<B>, begin: bool, at: f64, strength: f64) -> bool {
+    if begin {
+        // Never louder than it is by itself, and at most 7 dB softer.
+        let hush = 10.0 * std.f64.max(0.7 - tw_unit(strength, 0.7), 0.0)
+        d.hush = if d.waits && d.until == 1.0e300 { std.f64.min(d.hush, hush) } else { hush }
+        if !d.waits { d.waits = true; d.round = at; d.turn = 0u64 }
+        d.until = 1.0e300
+        return true
+    }
+    if !d.waits { return false }
+    d.until = at
+    for k in 0u64..RINGERS { if d.rings[k].live() && d.rings[k].kind == .WaitStart { d.rings[k].let_go((at - d.now) * d.rate - d.rings[k].ahead()) } }
+    true
+}
+
+/// Start the corners of the wait that fall into a block of `long` seconds from `d.now` on.
+fn Desk.go_round<B: Bank>(mut d: Desk<B>, long: f64) {
+    while d.waits {
+        let .Some(corner) = d.bank.wait(d.turn) else { return }
+        let next = d.round + corner.at
+        if next >= d.until { d.waits = false; return }
+        if next >= d.now + long { return }
+        // The sound stood still for a while: go on from here, and do not catch up.
+        if next < d.now - 0.1 { d.round = d.now; d.turn = 0u64; continue }
+        match corner.answer { .Struck(s) => { let soft = s; soft.db -= d.hush; let _ = d.ring(.WaitStart, soft, 0.7, next) }, .Object(a) => { let soft = a; soft.db -= d.hush; let _ = d.start(.WaitStart, soft, 0.7, seed_for(.WaitStart, d.turn), next) }, _ => {} }
+        d.turn += 1u64
+    }
 }
 
 /// Let a drawer that still slides fall silent at a second.
-fn Desk.end_slide(mut d: Desk, at: f64) {
+fn Desk.end_slide<B: Bank>(mut d: Desk<B>, at: f64) {
     for k in 0u64..VOICES {
         if !d.voices[k].live() || (d.voices[k].kind != .DrawerOpen && d.voices[k].kind != .DrawerClose) { continue }
         let to = d.voices[k].step.to_f64() - d.voices[k].wait.to_f64() + (at - d.now + 0.012) * d.rate
         d.voices[k].ends = std.num.min(d.voices[k].ends, std.f64.max(to, 0.0).to_u64())
     }
+    // One that is struck is over small contacts: those that were still to come are not heard.
+    for k in 0u64..RINGERS { if d.rings[k].live() && (d.rings[k].kind == .DrawerOpen || d.rings[k].kind == .DrawerClose) { d.rings[k].stop_at((at - d.now) * d.rate - d.rings[k].ahead(), 0.012) } }
 }
 
-fn Desk.start(mut d: Desk, kind: bm_motion_choreo.Touch, a: Act, strength: f64, seed: u64, at: f64) -> bool {
+fn Desk.start<B: Bank>(mut d: Desk<B>, kind: bm_motion_choreo.Touch, a: Act, strength: f64, seed: u64, at: f64) -> bool {
     // An idle one, or else the one that is nearest to its end, once it is past the half and so has faded.
     let (free, most) = (VOICES, 0.5f64)
     for k in 0u64..VOICES {
@@ -165,20 +285,22 @@ fn Desk.start(mut d: Desk, kind: bm_motion_choreo.Touch, a: Act, strength: f64, 
 
 /// The next block: the left half of `planes`, then the right. `now` is the second at which it is heard.
 @budget(max_heap_allocs: 0)
-pub fn Desk.fill(mut d: Desk, now: f64, mut planes: [f32]) {
+pub fn Desk.fill<B: Bank>(mut d: Desk<B>, now: f64, mut planes: [f32]) {
     let n = planes.len / 2u64
     for i in 0u64..planes.len { planes[i] = 0.0 }
-    if d.on { d.end_walk() } else { d.missed = .None }
+    if d.on { d.end_walk(); d.go_round(n.to_f64() / d.rate) } else { d.missed = .None; d.waits = false }
     if std.f64.is_finite(now) { d.now = now + n.to_f64() / d.rate }
     let to = if d.on { d.level } else { 0.0 }
     if to == 0.0 && d.heard == 0.0 {
         for k in 0u64..VOICES { d.voices[k].ends = 0u64 }
+        for k in 0u64..RINGERS { d.rings[k].ends = 0u64 }
         d.place.clear()
         return
     }
     let fed = false
     for k in 0u64..VOICES { if d.voices[k].live() { d.voices[k].add(mut planes[0u64..n]); fed = true } }
     d.place.add(mut planes[0u64..n], fed)
+    for k in 0u64..RINGERS { if d.rings[k].live() { d.rings[k].add(mut planes[0u64..n]) } }
     let ease = 1.0 - std.f64.exp(-1.0 / (0.004 * d.rate))
     for i in 0u64..n {
         d.heard = d.heard + ease * (to - d.heard)
