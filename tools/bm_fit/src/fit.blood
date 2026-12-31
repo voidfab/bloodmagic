@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: MIT
+namespace bm_fit
+
+@derive(Copy)
+pub struct FittedMode {
+    pub hz: f64
+    pub level_db: f64   // relative to strongest mode (0 dB = strongest)
+    pub abs_db: f64     // physical peak amplitude dBFS at onset
+    pub ring_s: f64     // seconds to fall 60 dB
+    pub prom_db: f64
+}
+
+pub struct NoisePart {
+    pub at_s: f64       // exact start time for click part
+    pub low_hz: f64
+    pub high_hz: f64
+    pub level_db: f64   // physical RMS dBFS
+    pub duration_s: f64 // for click part
+    pub width_pct: f64
+    pub sway_db: f64
+    pub pace_hz: f64
+    pub active: bool
+}
+
+pub struct EnvelopeFit {
+    pub duration_s: f64
+    pub onset_s: f64
+    pub peak_at_s: f64
+    pub attack_ms: f64
+    pub decay_t20_s: Option<f64>
+    pub percussive: bool
+    pub pre_floor_db: f64
+    pub peak_db: f64
+    pub hit_times: Vec<(f64, f64)>
+    pub curve: Vec<(f64, f64)>
+}
+
+pub struct RangeError {
+    pub name: str
+    pub diff_db: f64
+}
+
+pub struct FitReport {
+    pub name: str
+    pub ref_name: str
+    pub envelope: EnvelopeFit
+    pub modes: Vec<FittedMode>
+    pub click_noise: NoisePart
+    pub tail_noise: NoisePart
+    pub settings_text: str
+    pub blood_code: str
+    pub synth_sound: bm_sound_look.Sound
+    pub texture_diff: TextureDiff
+    pub range_errors: Vec<RangeError>
+    pub onset_err_ms: f64
+    pub attack_err_ms: f64
+    pub ref_t20_s: Option<f64>
+    pub synth_t20_s: Option<f64>
+    pub t20_err_s: Option<f64>
+    pub together_err: f64
+    pub ears_err: f64
+    pub ok: bool
+    pub poor_reasons: Vec<str>
+}
+
+fn sanitize_ident(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for b in bs {
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        out.push(if ok { std.text.ascii_lower(b) } else { 95u8 })
+    }
+    let s = std.text.from_utf8(out) ?? "sound_fit"
+    if s.len == 0u64 { return "sound_fit" }
+    let b0 = std.bytes.of_str(s)[0]
+    if b0 >= 48u8 && b0 <= 57u8 { "s_${s}" } else { s }
+}
+
+fn frame_rms_db(m: [f64], rate: f64, step_s: f64) -> Vec<f64> {
+    let step = std.num.max(1u64, (step_s * rate).round().to_u64())
+    let nf = std.num.max(1u64, m.len / step)
+    let out: Vec<f64> = Vec.with_capacity(nf)
+    for k in 0u64..nf {
+        let s0 = k * step
+        let s1 = std.num.min(m.len, s0 + step)
+        let p = 0.0f64
+        for i in s0..s1 { p += m[i] * m[i] }
+        out.push(db10(p / std.num.max(1u64, s1 - s0).to_f64()))
+    }
+    move out
+}
+
+fn measure_envelope(m: [f64], rate: f64, max_tone_prom: f64 = 20.0) -> EnvelopeFit {
+    let dur = m.len.to_f64() / rate
+    // 4 ms resolution locks onsets and attacks to <4 ms
+    let step_s = 0.004f64
+    let e4 = frame_rms_db(m, rate, step_s)
+    let nf = e4.len()
+    let pre_floor_db = percentile_vec(e4[..], 0.15)
+    let (pk_i, pk_db) = (0u64, -180.0f64)
+    for k in 0u64..nf { if e4[k] > pk_db { pk_db = e4[k]; pk_i = k } }
+
+    // Walk backward from peak to find the start of the event's sharp rise
+    let drop_thr = std.f64.max(pre_floor_db + 6.0, pk_db - 18.0)
+    // First look for the earliest major peak within 8 dB of global peak (handles beating antinodes after attack!)
+    let first_pk = pk_i
+    for k in 0u64..nf {
+        if e4[k] >= pk_db - 6.0 {
+            // Find local max within 80 ms of this first strong crossing
+            let best = k
+            let end_k = std.num.min(nf, k + 20u64)
+            for j in k..end_k { if e4[j] > e4[best] { best = j } }
+            first_pk = best
+            break
+        }
+    }
+    let fpk_db = e4[first_pk]
+    let f_thr = std.f64.max(pre_floor_db + 6.0, fpk_db - 18.0)
+    let on_i = first_pk
+    while on_i > 0u64 && e4[on_i] > f_thr { on_i -= 1u64 }
+    // Advance to first rising sample above floor + 3 dB (or f_thr)
+    if on_i + 1u64 < first_pk && e4[on_i] <= f_thr { on_i += 1u64 }
+    let onset_s = on_i.to_f64() * step_s
+    let peak_at_s = first_pk.to_f64() * step_s
+    let attack_ms = std.f64.max(2.0, (first_pk - on_i).to_f64() * step_s * 1000.0)
+
+    // Pre-onset baseline (50..300 ms before onset if available)
+    let pre_db = if on_i >= 12u64 {
+        let a = if on_i > 75u64 { on_i - 75u64 } else { 0u64 }
+        median_vec(e4[a..on_i - 2u64])
+    } else {
+        pre_floor_db
+    }
+    let jump_db = fpk_db - pre_db
+    // Check 20 ms smoothed post-onset decay for HONEST t20
+    let e20 = frame_rms_db(m, rate, 0.020)
+    let pk20_i = std.num.min(e20.len() - 1u64, (peak_at_s / 0.020).round().to_u64())
+    // Peak within 100 ms of first_pk in 20 ms frames
+    let p20_hi = std.num.min(e20.len(), pk20_i + 5u64)
+    for j in pk20_i..p20_hi { if e20[j] > e20[pk20_i] { pk20_i = j } }
+    let pk20_db = e20[pk20_i]
+    let decay_t20_s: Option<f64> = .None
+    let j = pk20_i + 1u64
+    while j < e20.len() {
+        if e20[j] <= pk20_db - 20.0 {
+            // Confirm it stays below -17 dB for at least 2 frames (40 ms) or to end of clip
+            let stays = true
+            let chk_end = std.num.min(e20.len(), j + 2u64)
+            for c in j..chk_end { if e20[c] > pk20_db - 17.0 { stays = false } }
+            if stays {
+                decay_t20_s = .Some(std.f64.max(0.01, (j - pk20_i).to_f64() * 0.020))
+                break
+            }
+        }
+        j += 1u64
+    }
+    // Interior dynamic contrast (p90 - p25 over middle 80% to ignore edge fade-ins):
+    // struck/isolated hits have >=19 dB contrast or clear resonant modes; continuous water/wind wash stays ~6-13 dB.
+    let i0 = e20.len() / 10u64
+    let i1 = std.num.max(i0 + 4u64, e20.len() - e20.len() / 10u64)
+    let dyn_span = percentile_vec(e20[i0..i1], 0.90) - percentile_vec(e20[i0..i1], 0.25)
+    let percussive = jump_db >= 14.0 && attack_ms <= 65.0 && (dyn_span >= 19.0 || (max_tone_prom >= 20.0 && jump_db >= 16.0))
+
+    // Collect distinct hit/bounce times (min 70 ms gap catches bolt bounces too!)
+    let hit_times: Vec<(f64, f64)> = []
+    if percussive {
+        let h_thr = std.f64.max(pre_floor_db + 12.0, pk_db - 16.0)
+        let k = 1u64
+        while k + 1u64 < nf && hit_times.len() < 10u64 {
+            if e4[k] >= h_thr && e4[k] >= e4[k - 1u64] && e4[k] >= e4[k + 1u64] {
+                let b = k
+                let lo_t = std.f64.max(pre_floor_db + 6.0, e4[k] - 18.0)
+                while b > 0u64 && e4[b] > lo_t && k - b < 18u64 { b -= 1u64 }
+                if b + 1u64 < k && e4[b] <= lo_t { b += 1u64 }
+                let ht = b.to_f64() * step_s
+                let rel_db = e4[k] - pk_db
+                // Require a genuine >=18 dB valley below peak (separates real bounces from 10-14 dB beating valleys!)
+                let dip_ok = hit_times.len() == 0u64 || (ht - hit_times[hit_times.len() - 1u64].0 >= 0.075 && e4[b] <= pk_db - 18.0 && e4[b] <= pre_floor_db + 14.0)
+                if dip_ok {
+                    hit_times.push((ht, rel_db))
+                    k += 18u64
+                    continue
+                }
+            }
+            k += 1u64
+        }
+        if hit_times.len() == 0u64 { hit_times.push((onset_s, 0.0)) }
+        onset_s = hit_times[0].0
+    }
+
+    // Build dense envelope curve anchored at onset_s (no pre-swell!)
+    let curve: Vec<(f64, f64)> = []
+    if percussive {
+        let pre_rel = std.f64.clamp(pre_db - pk_db, -70.0, -18.0)
+        if onset_s > 0.012 {
+            curve.push((0.0, pre_rel))
+            curve.push((onset_s - 0.004, pre_rel))
+        }
+        curve.push((onset_s, 0.0))
+        let rem = dur - onset_s
+        if rem > 0.05 {
+            let pts = 8u64
+            for i in 1u64..=pts {
+                let t = onset_s + rem * i.to_f64() / pts.to_f64()
+                let fi = std.num.min(e20.len() - 1u64, (t / 0.020).round().to_u64())
+                let rel = std.f64.clamp(e20[fi] - pk20_db, -65.0, 0.0)
+                if t > curve[curve.len() - 1u64].0 + 0.005 { curve.push((t, rel)) }
+            }
+        }
+    } else {
+        let pts = 16u64
+        for i in 0u64..pts {
+            let t = dur * i.to_f64() / (pts - 1u64).to_f64()
+            let fi = std.num.min(e20.len() - 1u64, (t / 0.020).round().to_u64())
+            let rel = std.f64.clamp(e20[fi] - pk20_db, -60.0, 0.0)
+            curve.push((t, rel))
+        }
+    }
+    EnvelopeFit {
+        duration_s: dur
+        onset_s
+        peak_at_s
+        attack_ms
+        decay_t20_s
+        percussive
+        pre_floor_db: pre_db
+        peak_db: pk_db
+        hit_times
+        curve
+    }
+}
+
+/// Calibrated FFT magnitude spectrum: returns physical peak sine amplitude in dBFS per bin.
+fn fft_sine_db(seg: [f64], nfft: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(nfft / 2u64, -180.0f64)
+    let .Some(plan) = bm_audio_dsp_pro.FftPlan.new(nfft) else { return out }
+    let re: Vec<f64> = Vec.filled(nfft, 0.0f64)
+    let im: Vec<f64> = Vec.filled(nfft, 0.0f64)
+    let L = std.num.min(nfft, seg.len)
+    if L < 32u64 { return out }
+    let wsum = 0.0f64
+    for i in 0u64..L {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / L.to_f64())
+        re[i] = seg[i] * w
+        wsum += w
+    }
+    let _ = plan.run(mut re[0u64..nfft], mut im[0u64..nfft], false)
+    let inv = 2.0 / std.f64.max(wsum, 1.0)
+    for k in 0u64..nfft / 2u64 {
+        let amp = std.f64.sqrt(re[k] * re[k] + im[k] * im[k]) * inv
+        out[k] = db20(amp)
+    }
+    move out
+}
+
+/// Extract up to 24 ringing modes (down to 30 Hz, keeping close beating pairs >=1.5 Hz apart),
+/// each with its own extrapolated onset level and exponential decay rate via multi-window regression.
+fn extract_modes_hires(m: [f64], rate: f64, env: EnvelopeFit) -> Vec<FittedMode> {
+    // Use 65536-pt zero-padded FFT (0.732 Hz/bin @ 48 kHz) to resolve close beating pairs!
+    let nfft = 65536u64
+    let bin_hz = rate / nfft.to_f64()
+    let start_s = if env.percussive { env.onset_s + 0.015 } else { 0.0 }
+    let start_samp = std.num.min(m.len - std.num.min(m.len, 1024u64), (start_s * rate).to_u64())
+    let avail = m.len - start_samp
+    let span_samp = std.num.min(avail, std.num.min(nfft, (1.40 * rate).to_u64()))
+    if span_samp < 512u64 { return [] }
+
+    let spec = fft_sine_db(m[start_samp..start_samp + span_samp], nfft)
+    let min_k = std.num.max(20u64, (30.0 / bin_hz).floor().to_u64())
+    let max_k = std.num.min(nfft / 2u64 - 50u64, (12000.0 / bin_hz).ceil().to_u64())
+
+    // Build 5 overlapping time slices (16384-pt FFT) across the post-onset ring to measure EACH mode's own decay!
+    let sub_n = 16384u64
+    let sub_bin = rate / sub_n.to_f64()
+    let max_ring = match env.decay_t20_s {
+        .Some(t20) => std.f64.clamp(t20 * 2.2, 0.18, 1.8)
+        .None => 1.8
+    }
+    let ring_dur = std.f64.min(max_ring, (m.len - start_samp).to_f64() / rate)
+    let win_len_s = std.f64.clamp(ring_dur * 0.34, 0.035, 0.32)
+    let win_samp = std.num.min(sub_n, std.num.max(512u64, (win_len_s * rate).round().to_u64()))
+    let n_slices = 5u64
+    let slice_t: Vec<f64> = []
+    let slice_specs: Vec<Vec<f64>> = []
+    let max_shift = if avail > win_samp { avail - win_samp } else { 0u64 }
+    let lim_shift = std.num.min(max_shift, (std.f64.max(0.05, ring_dur - win_len_s) * rate).to_u64())
+    for si in 0u64..n_slices {
+        let off = start_samp + (lim_shift * si) / (n_slices - 1u64)
+        let tc = ((off + win_samp / 2u64).to_f64() / rate) - env.onset_s
+        slice_t.push(std.f64.max(0.01, tc))
+        slice_specs.push(fft_sine_db(m[off..off + win_samp], sub_n))
+    }
+
+    let cands: Vec<FittedMode> = []
+    for k in min_k..max_k {
+        let v = spec[k]
+        if v <= spec[k - 1u64] || v < spec[k + 1u64] { continue }
+        if v < -95.0 { continue }
+        // Neighborhood median (±36 bins = ±26 Hz; wide enough to see beating pairs without raising floor)
+        let d = std.num.min(64u64, std.num.max(24u64, k / 18u64))
+        let neigh: Vec<f64> = []
+        let j = k - d
+        while j <= k + d {
+            if j + 5u64 < k || j > k + 5u64 { neigh.push(spec[j]) }
+            j += 2u64
+        }
+        let bg = median_vec(neigh[..])
+        let prom = v - bg
+        if prom < 6.0 { continue }
+        let (a, b, c) = (spec[k - 1u64], v, spec[k + 1u64])
+        let denom = a - 2.0 * b + c
+        let delta = if denom < -1.0e-9 { std.f64.clamp(0.5 * (a - c) / denom, -0.5, 0.5) } else { 0.0 }
+        let hz = (k.to_f64() + delta) * bin_hz
+
+        // Measure per-mode decay slope (dB/s) and onset start amplitude via weighted linear regression
+        let sk = std.num.min(sub_n / 2u64 - 2u64, std.num.max(1u64, (hz / sub_bin).round().to_u64()))
+        let ts: Vec<f64> = []
+        let ys: Vec<f64> = []
+        let max_y = -180.0f64
+        for si in 0u64..n_slices {
+            let sp = slice_specs[si]
+            let y = std.f64.max(sp[sk - 1u64], std.f64.max(sp[sk], sp[sk + 1u64]))
+            if si == 0u64 || y > max_y { max_y = y }
+            // Keep slices that haven't hit the noise floor
+            if y >= bg - 2.0 && y >= max_y - 36.0 {
+                ts.push(slice_t[si])
+                ys.push(y)
+            }
+        }
+        let abs_db = v
+        let ring_s = match env.decay_t20_s { .Some(t20) => std.f64.clamp(t20 * 3.0, 0.08, 12.0), .None => 3.5 }
+        if ts.len() >= 2u64 && ts[ts.len() - 1u64] - ts[0] >= 0.04 {
+            let (st, sy, stt, sty) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            let cnt = ts.len().to_f64()
+            for idx in 0u64..ts.len() {
+                st += ts[idx]; sy += ys[idx]
+                stt += ts[idx] * ts[idx]; sty += ts[idx] * ys[idx]
+            }
+            let den = cnt * stt - st * st
+            if den > 1.0e-9 {
+                let slope = (cnt * sty - st * sy) / den
+                let intercept = (sy - slope * st) / cnt
+                if slope < -1.5 {
+                    let max_r = match env.decay_t20_s { .Some(t20) => std.f64.clamp(t20 * 5.0, 0.4, 14.0), .None => 14.0 }
+                    ring_s = std.f64.clamp(-60.0 / slope, 0.03, max_r)
+                    abs_db = std.f64.clamp(intercept, v - 3.0, v + 12.0)
+                } else {
+                    ring_s = match env.decay_t20_s { .Some(t20) => std.f64.clamp(t20 * 3.0, 0.08, 12.0), .None => 8.0 }
+                    abs_db = std.f64.max(v, sy / cnt)
+                }
+            }
+        }
+        cands.push(FittedMode { hz, level_db: abs_db, abs_db, ring_s, prom_db: prom })
+    }
+    cands.sort_by(|a, b| cmp_f64(b.abs_db, a.abs_db))
+
+    // Close-pair-preserving NMS: >= max(1.5 Hz, 0.7% pitch) so beating pairs survive! Keep up to 24 modes.
+    let out: Vec<FittedMode> = []
+    let top_db = if cands.len() > 0u64 { cands[0].abs_db } else { 0.0 }
+    for c in cands {
+        if c.abs_db < top_db - 32.0 { break }
+        let clash = false
+        for o in out {
+            let min_sep = std.f64.max(1.5, 0.007 * o.hz)
+            if std.f64.abs(o.hz - c.hz) < min_sep { clash = true; break }
+        }
+        if !clash {
+            out.push(FittedMode { hz: c.hz, level_db: c.abs_db - top_db, abs_db: c.abs_db, ring_s: c.ring_s, prom_db: c.prom_db })
+            if out.len() >= 24u64 { break }
+        }
+    }
+    out.sort_by(|a, b| cmp_f64(a.hz, b.hz))
+    move out
+}
+
+fn stereo_width_pct(s: bm_sound_look.Sound) -> f64 {
+    let (all_p, side_p) = (1.0e-18f64, 0.0f64)
+    for i in 0u64..s.frames() {
+        let (l, r) = (s.left[i].to_f64(), s.right[i].to_f64())
+        all_p += 0.5 * (l * l + r * r)
+        side_p += 0.25 * (l - r) * (l - r)
+    }
+    std.f64.clamp(100.0 * side_p / all_p, 0.0, 50.0)
+}
+
+/// Split broadband noise into a SHORT CLICK part (at onset) and a TAIL part (after subtracting ringing mode bins).
+fn extract_click_and_tail(s: bm_sound_look.Sound, m: [f64], env: EnvelopeFit, modes: [FittedMode], stats: TextureStats) -> (NoisePart, NoisePart) {
+    let rate = s.rate
+    let width_pct = stereo_width_pct(s)
+    // Measure slow sway/pace for tail or continuous wash
+    let e300 = frame_rms_db(m, rate, 0.25)
+    let sway_db = if e300.len() >= 4u64 {
+        std.f64.clamp(percentile_vec(e300[..], 0.9) - percentile_vec(e300[..], 0.1), 0.0, 16.0)
+    } else { 0.0 }
+    let peaks = 0u64
+    for k in 1u64..std.num.max(1u64, e300.len()) - 1u64 {
+        if e300[k] > e300[k - 1u64] + 1.0 && e300[k] >= e300[k + 1u64] + 1.0 { peaks += 1u64 }
+    }
+    let pace_hz = std.f64.clamp(if peaks > 0u64 { peaks.to_f64() / std.f64.max(0.5, env.duration_s) } else { 0.8 }, 0.2, 8.0)
+
+    if !env.percussive {
+        let nb = stats.band_db.len()
+        let (lo_i, hi_i) = (0u64, nb - 1u64)
+        let found = false
+        for b in 0u64..nb {
+            if stats.band_db[b] >= -14.0 {
+                if !found { lo_i = b; found = true }
+                hi_i = b
+            }
+        }
+        let click_off = NoisePart { at_s: 0.0, low_hz: 1500.0, high_hz: 8000.0, level_db: -90.0, duration_s: 0.025, width_pct, sway_db: 0.0, pace_hz: 1.0, active: false }
+        let tail = NoisePart {
+            at_s: 0.0
+            low_hz: std.f64.clamp(stats.band_hz[lo_i] * 0.85, 30.0, 10000.0)
+            high_hz: std.f64.clamp(stats.band_hz[hi_i] * 1.15, 120.0, 15000.0)
+            level_db: stats.rms_db
+            duration_s: env.duration_s
+            width_pct
+            sway_db
+            pace_hz
+            active: true
+        }
+        return (click_off, tail)
+    }
+
+    // 1) CLICK PART: locate sharpest >1.2 kHz transient peak inside [onset-5ms .. onset+140ms] (catches both instant & 60ms trailing clicks like hull @ 1.4s!)
+    let srch_s0 = (std.f64.max(0.0, env.onset_s - 0.005) * rate).to_u64()
+    let srch_s1 = std.num.min(m.len, ((env.onset_s + 0.145) * rate).to_u64())
+    let hi_sig = highpass2(m[srch_s0..srch_s1], rate, 1200.0)
+    let e_hi = frame_rms_db(hi_sig[..], rate, 0.004)
+    let (hi_pk_i, hi_pk_db) = (0u64, -180.0f64)
+    for k in 0u64..e_hi.len() { if e_hi[k] > hi_pk_db { hi_pk_db = e_hi[k]; hi_pk_i = k } }
+    let click_at_s = srch_s0.to_f64() / rate + hi_pk_i.to_f64() * 0.004
+    let nfft = 4096u64
+    let bin_hz = rate / nfft.to_f64()
+    let c0 = (std.f64.max(0.0, click_at_s - 0.006) * rate).to_u64()
+    let c1 = std.num.min(m.len, c0 + (0.055 * rate).to_u64())
+    let r0 = std.num.min(m.len - std.num.min(m.len, 256u64), ((click_at_s + 0.12) * rate).to_u64())
+    let r1 = std.num.min(m.len, r0 + (0.35 * rate).to_u64())
+    let p_click = fft_sine_db(m[c0..c1], nfft)
+    let p_ring = fft_sine_db(m[r0..r1], nfft)
+
+    let has_low_modes = false
+    for md in modes { if md.hz < 450.0 { has_low_modes = true } }
+    let c_min_hz = if has_low_modes { 350.0 } else { 55.0 }
+    let nb_c = 14u64
+    let c_edges: Vec<f64> = []
+    for i in 0u64..=nb_c { c_edges.push(c_min_hz * std.f64.pow(15000.0 / c_min_hz, i.to_f64() / nb_c.to_f64())) }
+    let c_pow: Vec<f64> = Vec.filled(nb_c, 0.0f64)
+    let c_ex: Vec<f64> = Vec.filled(nb_c, -90.0f64)
+    let tot_click_p = 0.0f64
+    let max_ex = -90.0f64
+    for b in 0u64..nb_c {
+        let k0 = std.num.max(1u64, (c_edges[b] / bin_hz).floor().to_u64())
+        let k1 = std.num.min(nfft / 2u64, (c_edges[b + 1u64] / bin_hz).ceil().to_u64())
+        let (pc, pr) = (1.0e-18f64, 1.0e-18f64)
+        for k in k0..k1 {
+            pc += std.f64.pow(10.0, p_click[k] / 10.0)
+            pr += std.f64.pow(10.0, p_ring[k] / 10.0)
+        }
+        let ex = db10(pc) - db10(pr)
+        c_ex[b] = ex
+        let excess_p = std.f64.max(1.0e-18, pc - pr)
+        c_pow[b] = excess_p
+        if ex >= 3.5 {
+            tot_click_p += excess_p
+            if ex > max_ex { max_ex = ex }
+        }
+    }
+    let click_active = max_ex >= 4.0 && (hi_pk_db > env.peak_db - 45.0 || db10(tot_click_p) > env.peak_db - 48.0)
+    let (cl_lo, cl_hi) = (1800.0f64, 9500.0f64)
+    if click_active {
+        let max_cp = 1.0e-18f64
+        for b in 0u64..nb_c { if c_ex[b] >= 3.5 && c_pow[b] > max_cp { max_cp = c_pow[b] } }
+        let (bi0, bi1, fnd) = (0u64, nb_c - 1u64, false)
+        for b in 0u64..nb_c {
+            if c_ex[b] >= 3.0 && db10(c_pow[b]) >= db10(max_cp) - 16.0 {
+                if !fnd { bi0 = b; fnd = true }
+                bi1 = b
+            }
+        }
+        cl_lo = std.f64.clamp(c_edges[bi0], c_min_hz, 10000.0)
+        cl_hi = std.f64.clamp(c_edges[bi1 + 1u64], cl_lo * 1.4, 15500.0)
+    }
+    let click_db = -90.0f64
+    let click_dur = 0.032f64
+    if click_active {
+        let bp = bandpass2(m[c0..std.num.min(m.len, c0 + (0.14 * rate).to_u64())], rate, std.f64.sqrt(cl_lo * cl_hi), 0.7)
+        let e_c = frame_rms_db(bp[..], rate, 0.004)
+        let pk_c = -180.0f64
+        let pk_ci = 0u64
+        for k in 0u64..std.num.min(e_c.len(), 14u64) { if e_c[k] > pk_c { pk_c = e_c[k]; pk_ci = k } }
+        click_db = pk_c
+        let end_ci = pk_ci + 1u64
+        while end_ci < e_c.len() && e_c[end_ci] > pk_c - 15.0 { end_ci += 1u64 }
+        click_dur = std.f64.clamp((end_ci - pk_ci).to_f64() * 0.004, 0.014, 0.095)
+    }
+    let click_noise = NoisePart {
+        at_s: click_at_s, low_hz: cl_lo, high_hz: cl_hi, level_db: click_db, duration_s: click_dur, width_pct, sway_db: 0.0, pace_hz: 1.0, active: click_active
+    }
+
+    // 2) TAIL NOISE PART: measure residual broadband floor in [onset+65ms .. end] using median of unmasked bins (immune to mode skirts!)
+    let t0 = std.num.min(m.len - std.num.min(m.len, 1024u64), ((env.onset_s + 0.065) * rate).to_u64())
+    let t_len = std.num.min(m.len - t0, 32768u64)
+    let tnfft = 16384u64
+    let tbin = rate / tnfft.to_f64()
+    let tspec = fft_sine_db(m[t0..t0 + std.num.min(t_len, tnfft)], tnfft)
+    let masked: Vec<bool> = Vec.filled(tnfft / 2u64, false)
+    for md in modes {
+        let bk = (md.hz / tbin).round().to_u64()
+        let lo = if bk > 6u64 { bk - 6u64 } else { 0u64 }
+        let hi = std.num.min(tnfft / 2u64, bk + 7u64)
+        for k in lo..hi { masked[k] = true }
+    }
+    let nb_t = 16u64
+    let t_edges: Vec<f64> = []
+    for i in 0u64..=nb_t { t_edges.push(40.0 * std.f64.pow(14000.0 / 40.0, i.to_f64() / nb_t.to_f64())) }
+    let t_pow: Vec<f64> = Vec.filled(nb_t, 1.0e-18f64)
+    let (tot_res_p, max_tp) = (1.0e-18f64, 1.0e-18f64)
+    for b in 0u64..nb_t {
+        let k0 = std.num.max(2u64, (t_edges[b] / tbin).floor().to_u64())
+        let k1 = std.num.min(tnfft / 2u64, (t_edges[b + 1u64] / tbin).ceil().to_u64())
+        let vals: Vec<f64> = []
+        for k in k0..k1 {
+            if !masked[k] { vals.push(std.f64.pow(10.0, tspec[k] / 10.0) * 0.5) }
+        }
+        let p_band = if vals.len() > 0u64 { median_vec(vals[..]) * (k1 - k0).to_f64() / 1.5 } else { 1.0e-18 }
+        t_pow[b] = p_band
+        tot_res_p += p_band
+        if p_band > max_tp { max_tp = p_band }
+    }
+    let (ti0, ti1, tfnd) = (0u64, nb_t - 1u64, false)
+    for b in 0u64..nb_t {
+        if db10(t_pow[b]) >= db10(max_tp) - 14.0 {
+            if !tfnd { ti0 = b; tfnd = true }
+            ti1 = b
+        }
+    }
+    let tail_lo = std.f64.clamp(t_edges[ti0], 35.0, 9000.0)
+    let tail_hi = std.f64.clamp(t_edges[ti1 + 1u64], tail_lo * 1.4, 14500.0)
+    let tail_db = std.f64.min(env.peak_db - 8.0, db10(tot_res_p))
+    let tail_active = tail_db > env.peak_db - 44.0
+    let tail_noise = NoisePart {
+        at_s: env.onset_s, low_hz: tail_lo, high_hz: tail_hi, level_db: tail_db, duration_s: std.f64.max(0.1, env.duration_s - env.onset_s), width_pct, sway_db: std.f64.min(sway_db, 6.0), pace_hz, active: tail_active
+    }
+    (click_noise, tail_noise)
+}
+
+fn format_level_curve(pts: [(f64, f64)], base_db: f64) -> str {
+    let out = ""
+    let last_t = -1.0f64
+    for i in 0u64..pts.len() {
+        let t = pts[i].0
+        if t <= last_t + 0.0005 { continue }
+        last_t = t
+        let v = std.f64.clamp(base_db + pts[i].1, -90.0, 6.0)
+        let s = "${bm_sound_look.fixed(t, 3u32)}:${bm_sound_look.fixed(v, 1u32)}"
+        out = if out.len == 0u64 { s } else { "${out} ${s}" }
+    }
+    out
+}
+
+fn build_settings_text(env: EnvelopeFit, modes: [FittedMode], click_n: NoisePart, tail_n: NoisePart, stats: TextureStats) -> str {
+    let len_s = std.f64.clamp(env.duration_s, 0.25, 30.0)
+    let pk = std.f64.clamp(stats.peak_db, -36.0, -1.5)
+    let out = "length ${bm_sound_look.fixed(len_s, 3u32)}\npeak ${bm_sound_look.fixed(pk, 1u32)}\n"
+
+    if env.percussive {
+        // 1) Ringing modes locked to exact event hit times (hard=100, compensated for mallet LPF)
+        if modes.len > 0u64 {
+            let rings_s = ""
+            let decay_s = ""
+            let last_hz = 0.0f64
+            for i in 0u64..modes.len {
+                let md = modes[i]
+                let hz = if md.hz <= last_hz + 0.2 { last_hz + 0.25 } else { md.hz }
+                last_hz = hz
+                // Compensate Struck's hard=100 corner (15 kHz) so HF modes play at exact true level
+                let comp = 20.0 * std.f64.log10(1.0 + (hz / 15000.0) * (hz / 15000.0))
+                let r_db = std.f64.clamp(md.level_db + comp, -60.0, 6.0)
+                let r_pair = "${bm_sound_look.fixed(hz, 2u32)}:${bm_sound_look.fixed(r_db, 1u32)}"
+                let d_pair = "${bm_sound_look.fixed(hz, 2u32)}:${bm_sound_look.fixed(md.ring_s, 3u32)}"
+                rings_s = if i == 0u64 { r_pair } else { "${rings_s} ${r_pair}" }
+                decay_s = if i == 0u64 { d_pair } else { "${decay_s} ${d_pair}" }
+            }
+            let hits_s = ""
+            let top_mode_abs = modes[0].abs_db
+            for md in modes { if md.abs_db > top_mode_abs { top_mode_abs = md.abs_db } }
+            for i in 0u64..env.hit_times.len() {
+                let (ht, rel) = env.hit_times[i]
+                let t_cl = std.f64.clamp(ht, 0.0, len_s - 0.01)
+                let h_db = std.f64.clamp(top_mode_abs + rel, -60.0, 6.0)
+                let pair = "${bm_sound_look.fixed(t_cl, 3u32)}:${bm_sound_look.fixed(h_db, 1u32)}"
+                hits_s = if i == 0u64 { pair } else { "${hits_s} ${pair}" }
+            }
+            out = "${out}\nstruck modes\n  hits ${hits_s}\n  rings ${rings_s}\n  decay ${decay_s}\n  hard 100\n"
+        }
+        // 2) Short bright click noise part locked to exact click peak time (snap to onset if within 20 ms)
+        if click_n.active {
+            let raw_lag = click_n.at_s - env.onset_s
+            let lag = if std.f64.abs(raw_lag) < 0.020 { 0.0 } else { std.f64.clamp(raw_lag, 0.0, 0.140) }
+            let cpts: Vec<(f64, f64)> = []
+            let t_prev = -1.0f64
+            for (ht, rel) in env.hit_times {
+                let t0 = std.f64.clamp(ht + lag, 0.0, len_s - 0.01)
+                let pre = std.f64.max(0.0, t0 - 0.002)
+                if pre > t_prev + 0.002 {
+                    if cpts.len() == 0u64 && pre > 0.002 { cpts.push((0.0, -90.0)) }
+                    cpts.push((pre, -90.0))
+                }
+                cpts.push((t0, std.f64.clamp(click_n.level_db + rel, -85.0, 6.0)))
+                let t_end = std.f64.min(len_s, t0 + click_n.duration_s)
+                if t_end > t0 + 0.004 { cpts.push((t_end, -90.0)) }
+                t_prev = t_end
+            }
+            if t_prev < len_s - 0.01 { cpts.push((len_s, -90.0)) }
+            let clvl = format_level_curve(cpts[..], 0.0)
+            out = "${out}\nnoise click\n  level ${clvl}\n  low ${bm_sound_look.fixed(click_n.low_hz, 0u32)}\n  high ${bm_sound_look.fixed(click_n.high_hz, 0u32)}\n  under ${bm_sound_look.fixed(click_n.low_hz, 0u32)}\n  top ${bm_sound_look.fixed(std.f64.min(18000.0, click_n.high_hz * 1.2), 0u32)}\n  steep 1\n  width ${bm_sound_look.fixed(click_n.width_pct, 0u32)}\n"
+        }
+        // 3) Tail noise part (steeply band-limited so NO spurious HF cloud leaks!)
+        if tail_n.active {
+            let tlvl = format_level_curve(env.curve[..], tail_n.level_db)
+            out = "${out}\nnoise tail\n  level ${tlvl}\n  low ${bm_sound_look.fixed(tail_n.low_hz, 0u32)}\n  high ${bm_sound_look.fixed(tail_n.high_hz, 0u32)}\n  under ${bm_sound_look.fixed(tail_n.low_hz, 0u32)}\n  top ${bm_sound_look.fixed(tail_n.high_hz, 0u32)}\n  steep 2\n  width ${bm_sound_look.fixed(tail_n.width_pct, 0u32)}\n  sway ${bm_sound_look.fixed(tail_n.sway_db, 1u32)}\n  pace ${bm_sound_look.fixed(tail_n.pace_hz, 2u32)}\n"
+        }
+    } else {
+        // Continuous broadband texture (e.g., water wash / wind / ambience):
+        // 3 steeply-bounded noise bands driven by the shared measured envelope so bands move together & match spectral shape!
+        let specs: [(str, f64, f64, u64, u64); 3] = [
+            ("wash_lo", 75.0, 480.0, 1u64, 9u64)
+            ("wash_mid", 480.0, 2400.0, 9u64, 16u64)
+            ("wash_hi", 2400.0, 11000.0, 16u64, 23u64)
+        ]
+        for (nm, lo, hi, b0, b1) in specs {
+            let p_sum = 1.0e-18f64
+            for b in b0..std.num.min(b1, stats.band_db.len()) {
+                p_sum += std.f64.pow(10.0, stats.band_db[b] / 10.0)
+            }
+            let rel_b = db10(p_sum)
+            if rel_b > -38.0 {
+                let lvl = format_level_curve(env.curve[..], stats.rms_db + rel_b)
+                out = "${out}\nnoise ${nm}\n  level ${lvl}\n  low ${bm_sound_look.fixed(lo, 0u32)}\n  high ${bm_sound_look.fixed(hi, 0u32)}\n  under ${bm_sound_look.fixed(lo, 0u32)}\n  top ${bm_sound_look.fixed(hi, 0u32)}\n  steep 2\n  width ${bm_sound_look.fixed(tail_n.width_pct, 0u32)}\n  sway ${bm_sound_look.fixed(std.f64.min(tail_n.sway_db, 8.0), 1u32)}\n  pace ${bm_sound_look.fixed(tail_n.pace_hz, 2u32)}\n"
+            }
+        }
+        // Add subtle organic water/lap grains when continuous texture has high impulsive kurtosis
+        if stats.kurt_hi > 7.5 {
+            let glvl = format_level_curve(env.curve[..], stats.rms_db - 6.0)
+            out = "${out}\ngrains laps\n  level ${glvl}\n  rate 14\n  pitch 700\n  apart 16\n  long 32\n  soft 15\n  vary 18\n  of noise\n  spread ${bm_sound_look.fixed(std.f64.min(100.0, tail_n.width_pct * 2.0), 0u32)}\n"
+        }
+    }
+    out
+}
+
+fn build_blood_code(name: str, env: EnvelopeFit, modes: [FittedMode], click_n: NoisePart, tail_n: NoisePart, settings_text: str, ok: bool, poor_reasons: Vec<str>) -> str {
+    let id = sanitize_ident(name)
+    let f0 = if modes.len > 0u64 { modes[0].hz } else { 220.0 }
+    let t20_code = match env.decay_t20_s {
+        .Some(v) => "Option.Some(${bm_sound_look.fixed(v, 3u32)})"
+        .None => "Option.None"
+    }
+    let header = if ok {
+        "// Generated by bm_fit (verdict: OK)\n"
+    } else {
+        "// POOR FIT: ${std.text.join(poor_reasons, "; ")}\n// Generated by bm_fit (verdict: POOR — fit is for things that ring; for water, wind and rattles use check only)\n"
+    }
+    let out = "${header}namespace ${id}_fit\n\n"
+    out = "${out}pub const ONSET_S: f64 = ${bm_sound_look.fixed(env.onset_s, 3u32)}\n"
+    out = "${out}pub const ATTACK_MS: f64 = ${bm_sound_look.fixed(env.attack_ms, 1u32)}\n"
+    out = "${out}pub const DECAY_T20_S: Option<f64> = ${t20_code}\n"
+    out = "${out}pub const BASE_HZ: f64 = ${bm_sound_look.fixed(f0, 2u32)}\n"
+    out = "${out}pub const CLICK_BAND_HZ: (f64, f64) = (${bm_sound_look.fixed(click_n.low_hz, 1u32)}, ${bm_sound_look.fixed(click_n.high_hz, 1u32)})\n"
+    out = "${out}pub const TAIL_BAND_HZ: (f64, f64) = (${bm_sound_look.fixed(tail_n.low_hz, 1u32)}, ${bm_sound_look.fixed(tail_n.high_hz, 1u32)})\n\n"
+    out = "${out}pub fn ${id}_modes() -> Vec<bm_synth_dsp.Mode> {\n    [\n"
+    for md in modes {
+        let ratio = md.hz / f0
+        let gain = std.f64.pow(10.0, md.level_db / 20.0)
+        out = "${out}        bm_synth_dsp.Mode { ratio: ${bm_sound_look.fixed(ratio, 4u32)}, gain: ${bm_sound_look.fixed(gain, 4u32)}, ring: ${bm_sound_look.fixed(md.ring_s, 3u32)} },\n"
+    }
+    out = "${out}    ]\n}\n\n"
+    out = "${out}pub fn ${id}_settings() -> str {\n    \"${json_escape(settings_text)}\"\n}\n"
+    out
+}
+
+pub fn fit_clip(ref_clip: Clip, name: str) -> FitReport fails { Wrong } {
+    let (ref_stats, _, _) = measure_texture(ref_clip.sound)
+    let m = mono_of(ref_clip.sound)
+    let env = measure_envelope(m[..], ref_clip.sound.rate, ref_stats.max_tone_prom)
+    let modes = if env.percussive || ref_stats.max_tone_prom >= 10.0 {
+        extract_modes_hires(m[..], ref_clip.sound.rate, env)
+    } else {
+        []
+    }
+    let (click_n, tail_n) = extract_click_and_tail(ref_clip.sound, m[..], env, modes[..], ref_stats)
+    let settings_text = build_settings_text(env, modes[..], click_n, tail_n, ref_stats)
+    let parsed = try { bm_sound_maker.parse(settings_text)? } catch { e => {
+        fail Wrong { why: "generated settings failed parse (line ${e.line}): ${e.why}" }
+    } }
+    let made = try { parsed.play("${sanitize_ident(name)}_fit")? } catch { e => {
+        fail Wrong { why: "generated settings failed synthesis: ${e.why}" }
+    } }
+    let (synth_stats, _, _) = measure_texture(made.sound)
+    let sm = mono_of(made.sound)
+    let synth_env = measure_envelope(sm[..], made.sound.rate, synth_stats.max_tone_prom)
+    let tdiff = compare_texture(ref_clip.sound.name, ref_stats.clone(), synth_stats.clone())
+
+    let b_ref = ref_clip.sound.balance(0.0, ref_clip.sound.seconds())
+    let b_syn = made.sound.balance(0.0, made.sound.seconds())
+    let range_errors: Vec<RangeError> = []
+    for k in 0u64..bm_sound_look.RANGES.len {
+        let d = db10(b_syn[k]) - db10(b_ref[k])
+        range_errors.push(RangeError { name: bm_sound_look.RANGES[k].0.clone(), diff_db: d })
+    }
+
+    let onset_err_ms = (synth_env.onset_s - env.onset_s) * 1000.0
+    let attack_err_ms = synth_env.attack_ms - env.attack_ms
+    let t20_err_s: Option<f64> = match (env.decay_t20_s, synth_env.decay_t20_s) {
+        (.Some(rt), .Some(st)) => .Some(st - rt)
+        _ => .None
+    }
+    let together_err = synth_stats.together - ref_stats.together
+    let ears_err = synth_stats.ears - ref_stats.ears
+
+    // Honest quality gate: fail (exit 2) when fit is far off!
+    let poor_reasons: Vec<str> = []
+    if tdiff.shape_db > 7.5 {
+        poor_reasons.push("spectral shape off by ${bm_sound_look.fixed(tdiff.shape_db, 1u32)} dB (>7.5 dB)")
+    }
+    if env.percussive {
+        if std.f64.abs(onset_err_ms) > 15.0 {
+            poor_reasons.push("onset off by ${bm_sound_look.signed(onset_err_ms, 1u32)} ms (>15 ms)")
+        }
+        if std.f64.abs(attack_err_ms) > 10.0 {
+            poor_reasons.push("attack off by ${bm_sound_look.signed(attack_err_ms, 1u32)} ms (>10 ms)")
+        }
+    }
+    if t20_err_s is .Some(dt) {
+        let rt = env.decay_t20_s ?? 0.5
+        let tol = std.f64.max(0.20, 0.45 * rt)
+        if std.f64.abs(dt) > tol {
+            poor_reasons.push("t20 off by ${bm_sound_look.signed(dt, 2u32)} s (tol ${bm_sound_look.fixed(tol, 2u32)} s)")
+        }
+    }
+    if !env.percussive && std.f64.abs(together_err) > 0.35 {
+        poor_reasons.push("bands-together off by ${bm_sound_look.signed(together_err, 2u32)} (>0.35)")
+    }
+    let ok = poor_reasons.len() == 0u64
+
+    let ref_t20_s = env.decay_t20_s
+    let blood_code = build_blood_code(name, env, modes[..], click_n, tail_n, settings_text, ok, poor_reasons.clone())
+    FitReport {
+        name: sanitize_ident(name)
+        ref_name: ref_clip.sound.name.clone()
+        envelope: env
+        modes
+        click_noise: click_n
+        tail_noise: tail_n
+        settings_text
+        blood_code
+        synth_sound: move made.sound
+        texture_diff: tdiff
+        range_errors
+        onset_err_ms
+        attack_err_ms
+        ref_t20_s
+        synth_t20_s: synth_env.decay_t20_s
+        t20_err_s
+        together_err
+        ears_err
+        ok
+        poor_reasons
+    }
+}
