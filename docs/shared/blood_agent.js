@@ -104,7 +104,12 @@ export function openAgent({ api, id, canvas, reduced, after }) {
     }),
     history: () => decoder.decode(reader(HISTORY)),
   });
-  const ready = () => loading ??= openReader().then(r => { reader = r; return now; }, e => { loading = undefined; throw e; });
+  const ready = () => loading ??= openReader().then(r => {
+    reader = r;
+    // A page may make room for what it shows about agents.
+    document.documentElement.dataset.agents = "";
+    return now;
+  }, e => { loading = undefined; throw e; });
   const agent = { ready, get now() { return reader && now; } };
   for (const name of Object.keys(now)) agent[name] = async (...a) => (await ready())[name](...a);
   Object.defineProperty(canvas, "bloodAgent", { value: Object.freeze(agent) });
