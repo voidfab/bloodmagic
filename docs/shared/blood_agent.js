@@ -5,6 +5,10 @@
 //   canvas.bloodAgent.read()            the page as text. read({ since }) tells what changed
 //   canvas.bloodAgent.act("click save") the answer at once, with a number in `seq`
 //   await canvas.bloodAgent.wait(seq)   the outcome, without asking again and again
+//   act("watch now lost")               a number to wait for until the source stands like that
+//
+// A tool that sends real mouse or key events to the browser looks like a person here, and no page can
+// tell the difference. The rules for agents hold for what comes in this way.
 //
 // bmAgent() loads the bridge with its remote calls (../components/agent-bridge.js).
 const [AGAIN, READ, LIST, ROWS, ACT, OUTCOME, STANDS, PAUSE, PERSON, HISTORY] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
