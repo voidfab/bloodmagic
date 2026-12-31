@@ -1,6 +1,6 @@
 # Package catalog
 
-495 libraries and 31 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+496 libraries and 31 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -362,7 +362,7 @@
 | --- | --- | --- |
 | [`bm_timeline`](libs/ui/bm_timeline/) | App | Keyframes, easing curves and clips |
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
-| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Animate moving destinations, shared controls, waves and local clocks |
+| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Core | Animate moving destinations, shared controls, waves and local clocks |
 | [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Experimental | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
 | [`bm_scale_motion`](libs/ui/bm_scale_motion/) | App | Continuous navigation from terrain to individual objects |
@@ -665,6 +665,14 @@
 | [`bm_magic_looks`](libs/magic/bm_magic_looks/) | Experimental | Skins, halftones, dot type and tilts |
 | [`bm_magic_map`](libs/magic/bm_magic_map/) | Experimental | Procedural island and feed wall |
 | [`bm_magic_world`](libs/magic/bm_magic_world/) | Experimental | World files and data for the console pages |
+
+## Labs
+
+1 packages in `libs/labs`: ideas that are kept for later and are not finished.
+
+| Package | Tier | What it does |
+| --- | --- | --- |
+| [`bm_lab_string`](libs/labs/bm_lab_string/) | Experimental | A control with a steel string along it: how it moves and how it sounds |
 
 ## Integration and tools
 
