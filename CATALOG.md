@@ -1,6 +1,6 @@
 # Package catalog
 
-494 libraries and 28 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 29 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -423,7 +423,7 @@
 
 ## Graphics
 
-85 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+86 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -449,6 +449,7 @@
 | [`bm_discharge`](libs/gpu/bm_discharge/) | Experimental | Branching discharge that grows from a field, in the air or over a surface: lightning, nerves, roots |
 | [`bm_rainfall`](libs/gpu/bm_rainfall/) | Experimental | Rain on a clock that can stop and run back, with drops as lenses and rings on water, for shaders |
 | [`bm_ripples`](libs/gpu/bm_ripples/) | Experimental | Standing rings in a shaken basin and single rings that cross it, for shaders |
+| [`bm_footprints`](libs/gpu/bm_footprints/) | Experimental | A thin layer of dust that takes the prints of someone who walks, and lifts a little, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -667,7 +668,7 @@
 
 ## Integration and tools
 
-30 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+31 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -703,6 +704,7 @@
 | [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
 | [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
+| [`bm_mesh_light`](tools/bm_mesh_light/) | Tool | Thin a finished mesh to what its picture needs and pack it for a page |
 | [`bm_threshold_data`](tools/bm_threshold_data/) | Tool | Register USGS terrain and community street geometry at the Grand Canyon depot |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
 | [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Optimize and shrink freestanding WebAssembly modules in pure Blood |

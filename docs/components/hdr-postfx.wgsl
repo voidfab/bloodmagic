@@ -294,5 +294,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
   let d0 = ign(in.pos.xy);
   let d1 = ign(in.pos.xy + vec2<f32>(17.13, 31.47));
   let tri = (d0 - d1) * (0.5 / 255.0);
-  return vec4<f32>(clamp(linear_to_srgb(mapped) + vec3<f32>(tri), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+  let alpha = 1.0 - clamp(pass_p.extra.y, 0.0, 1.0);
+  let srgb = clamp(linear_to_srgb(mapped) + vec3<f32>(tri), vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(srgb * alpha, alpha);
 }
