@@ -1,6 +1,6 @@
 # Package catalog
 
-495 libraries and 29 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 30 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -668,7 +668,7 @@
 
 ## Integration and tools
 
-31 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+32 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -688,6 +688,7 @@
 | [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Make a sound from text, hold it against a target, and see what an ear would notice |
 | [`bm_fit`](tools/bm_fit/) | Tool | Check a made sound against real recordings and point out where it sounds synthetic |
 | [`bm_score`](tools/bm_score/) | Tool | Write one time table for a picture and its sound, as WGSL and Blood |
+| [`bm_shoot`](tools/bm_shoot/) | Tool | Draw one frame of a Visual Craft study on the Mac's GPU, without a browser, or check them all |
 | [`bm_spiral_music_cli`](tools/bm_spiral_music_cli/) | Tool | Write one round of the spiral's music as a WAV file |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_task`](tools/bm_task/) | Tool | Runs our saved commands, so people, agents and GitHub all run the same ones |

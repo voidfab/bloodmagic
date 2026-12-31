@@ -6,13 +6,15 @@ The scene uses three separate sources. The footprint ties them together approxim
 
 ## Music
 
-[South Rim](south-rim.flac) plays in the Grand Canyon film. [Snowline](snowline.flac) plays on Mount St. Helens. Its glass tones follow 128 elevations along the CAM-01 sightline. Both pieces run for 80 seconds. Blood synthesises the strings, felt piano and percussion and renders the room response. The scores include no third-party recordings. The source is in the [Threshold example](https://github.com/voidfab/bloodmagic/tree/main/examples/threshold/src). Both stereo files use 16-bit samples at 48 kHz.
+[South Rim](south-rim.flac) plays in the Grand Canyon film. [Snowline](snowline.flac) plays on Mount St. Helens. Its glass tones follow 128 elevations along the CAM-01 sightline. Both pieces run for 80 seconds. [High Country](high-country.flac) plays on the Monitor Ridge tour and runs for 54 seconds. Its plucked line rises with the elevation profile of the route. Blood synthesises the strings, felt piano and percussion and renders the room response. The scores include no third-party recordings. The source is in the [Threshold example](https://github.com/voidfab/bloodmagic/tree/main/examples/threshold/src). The three stereo files use 16-bit samples at 48 kHz.
 
 ```sh
 blood run threshold.main -- --score > south-rim.wav
 ffmpeg -i south-rim.wav -map_metadata -1 -sample_fmt s16 -compression_level 8 south-rim.flac
 blood run threshold.main -- --query '?site=crater&view=sightline' --score > snowline.wav
 ffmpeg -i snowline.wav -map_metadata -1 -sample_fmt s16 -compression_level 8 snowline.flac
+blood run threshold.main -- --study hike --score > high-country.wav
+ffmpeg -i high-country.wav -map_metadata -1 -sample_fmt s16 -compression_level 8 high-country.flac
 ```
 
 ## Architecture
