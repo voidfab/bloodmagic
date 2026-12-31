@@ -1,0 +1,632 @@
+namespace bm_shoot
+
+pub struct CheckIssue {
+    pub study_id: u32
+    pub number: str
+    pub name: str
+    pub stage: str
+    pub message: str
+}
+
+pub struct CheckSummary {
+    pub total: u64
+    pub rendered: u64
+    pub compiled_only: u64
+    pub parsed_only: u64
+    pub skipped: u64
+    pub failed: u64
+    pub total_ms: f64
+    pub issues: Vec<CheckIssue>
+    pub notes: Vec<str>
+}
+
+pub fn check_size_240(w: u32, h: u32) -> (u32, u32) {
+    let long = if w >= h { w } else { h }
+    if long == 0u32 { return (240u32, 240u32) }
+    let scale = 240.0 / long.to_f64()
+    let sw = (w.to_f64() * scale + 0.5).floor().to_u32()
+    let sh = (h.to_f64() * scale + 0.5).floor().to_u32()
+    let ew = if sw < 2u32 { 2u32 } else if sw % 2u32 == 1u32 { sw + 1u32 } else { sw }
+    let eh = if sh < 2u32 { 2u32 } else if sh % 2u32 == 1u32 { sh + 1u32 } else { sh }
+    (ew, eh)
+}
+
+pub fn is_single_color_rgba(rgba: [u8]) -> Option<(u8, u8, u8)> {
+    if rgba.len < 4u64 { return .Some((0u8, 0u8, 0u8)) }
+    let r0 = rgba[0]
+    let g0 = rgba[1]
+    let b0 = rgba[2]
+    let i = 4u64
+    while i + 3u64 < rgba.len {
+        if rgba[i] != r0 || rgba[i + 1u64] != g0 || rgba[i + 2u64] != b0 {
+            return .None
+        }
+        i += 4u64
+    }
+    .Some((r0, g0, b0))
+}
+
+priv fn constants_key(cs: [(str, f64)]) -> str {
+    if cs.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for (k, v) in cs {
+        parts.push("${k}=${v.to_bits()}")
+    }
+    std.text.join(parts, ";")
+}
+
+priv fn stage_label(st: bm_gpu_plan.Stage, si: u64) -> str {
+    if st.name.is_empty() { "stage[${si}]" } else { st.name.clone() }
+}
+
+priv struct CachedLib {
+    key: str
+    cm: CompiledMsl
+    lib: metal.Library
+}
+
+priv struct CachedFill {
+    key: str
+    pipe: metal.Pipeline
+    wg: (u64, u64, u64)
+    size_slots: Vec<u32>
+}
+
+priv struct SharedGpu {
+    dev: metal.Device
+    q: metal.Queue
+    clamp_s: metal.Sampler
+    repeat_s: metal.Sampler
+    tile_s: metal.Sampler
+    ds_write: metal.DepthStencilState
+    ds_behind: metal.DepthStencilState
+    ds_level: metal.DepthStencilState
+    ds_ignore: metal.DepthStencilState
+    dummy: metal.Texture
+    three_corners: metal.Buffer
+    p_pre: metal.RenderPipeline
+    p_down: metal.RenderPipeline
+    p_up: metal.RenderPipeline
+    p_glare: metal.RenderPipeline
+    p_comp: metal.RenderPipeline
+}
+
+priv fn close_shared_gpu(move g: SharedGpu) needs { metal.MetalSys } {
+    metal.RenderPipeline.close(move g.p_comp)
+    metal.RenderPipeline.close(move g.p_glare)
+    metal.RenderPipeline.close(move g.p_up)
+    metal.RenderPipeline.close(move g.p_down)
+    metal.RenderPipeline.close(move g.p_pre)
+    metal.Buffer.close(move g.three_corners)
+    metal.Texture.close(move g.dummy)
+    metal.DepthStencilState.close(move g.ds_ignore)
+    metal.DepthStencilState.close(move g.ds_level)
+    metal.DepthStencilState.close(move g.ds_behind)
+    metal.DepthStencilState.close(move g.ds_write)
+    metal.Sampler.close(move g.tile_s)
+    metal.Sampler.close(move g.repeat_s)
+    metal.Sampler.close(move g.clamp_s)
+    metal.Queue.close(move g.q)
+    metal.Device.close(move g.dev)
+}
+
+priv struct StudyHandles {
+    fill_cache: Vec<CachedFill> = []
+    lib_cache: Vec<CachedLib> = []
+    layers: Vec<LayerSlot> = []
+    stages_rt: Vec<StageRuntime> = []
+    data_bufs: Vec<metal.Buffer> = []
+    store_bufs: Vec<metal.Buffer> = []
+    mesh_bufs: Vec<metal.Buffer> = []
+    baked_texs: Vec<metal.Texture> = []
+}
+
+priv fn close_study_handles(move h: StudyHandles) needs { metal.MetalSys } {
+    for cf in h.fill_cache { metal.Pipeline.close(move cf.pipe) }
+    for bt in h.baked_texs { metal.Texture.close(move bt) }
+    for mb in h.mesh_bufs { metal.Buffer.close(move mb) }
+    for sb in h.store_bufs { metal.Buffer.close(move sb) }
+    for db in h.data_bufs { metal.Buffer.close(move db) }
+    for sr in h.stages_rt {
+        for dc in sr.draws { metal.RenderPipeline.close(move dc.pipe) }
+        if sr.msaa_color is .Some(t) { metal.Texture.close(move t) }
+        if sr.msaa_glow is .Some(t) { metal.Texture.close(move t) }
+        if sr.depth_tex is .Some(t) { metal.Texture.close(move t) }
+    }
+    for l in h.layers { metal.Texture.close(move l.tex) }
+    for cl in h.lib_cache { metal.Library.close(move cl.lib) }
+}
+
+priv fn init_shared_gpu(root: str) -> SharedGpu needs { metal.MetalSys, std.sys.Fs } fails { ShootError } {
+    let post_wgsl = read_text("${root}/docs/components/hdr-postfx.wgsl")?
+    let (pm, pi) = parse_and_validate_wgsl_strict(post_wgsl, "hdr-postfx")?
+    let post_msl = translate_module_msl(pm, pi, [], "hdr-postfx", true)?
+    try {
+        let dev = metal.Device.system_default()?
+        let q = dev.new_queue()?
+        let clamp_s = dev.new_sampler_3d(.Linear, .Linear, .NotMipmapped, .ClampToEdge, .ClampToEdge, .ClampToEdge, 1u32)?
+        let repeat_s = dev.new_sampler_3d(.Linear, .Linear, .NotMipmapped, .Repeat, .Repeat, .Repeat, 1u32)?
+        let tile_s = dev.new_sampler_3d(.Linear, .Linear, .Linear, .Repeat, .Repeat, .Repeat, 1u32)?
+        let ds_write = dev.new_depth_stencil_state(.Less, true)?
+        let ds_behind = dev.new_depth_stencil_state(.Less, false)?
+        let ds_level = dev.new_depth_stencil_state(.LessEqual, false)?
+        let ds_ignore = dev.new_depth_stencil_state(.Always, false)?
+        let post_lib = dev.new_library(post_msl.text)?
+        defer { metal.Library.close(move post_lib) }
+        let fn_quad = post_lib.new_function(post_msl.entry_names.get("vs_quad") ?? "vs_quad")?
+        defer { metal.Function.close(move fn_quad) }
+        let fn_pre = post_lib.new_function(post_msl.entry_names.get("fs_prefilter") ?? "fs_prefilter")?
+        defer { metal.Function.close(move fn_pre) }
+        let fn_down = post_lib.new_function(post_msl.entry_names.get("fs_kawase_down") ?? "fs_kawase_down")?
+        defer { metal.Function.close(move fn_down) }
+        let fn_up = post_lib.new_function(post_msl.entry_names.get("fs_kawase_up") ?? "fs_kawase_up")?
+        defer { metal.Function.close(move fn_up) }
+        let fn_glare = post_lib.new_function(post_msl.entry_names.get("fs_anamorphic_glare") ?? "fs_anamorphic_glare")?
+        defer { metal.Function.close(move fn_glare) }
+        let fn_comp = post_lib.new_function(post_msl.entry_names.get("fs_composite") ?? "fs_composite")?
+        defer { metal.Function.close(move fn_comp) }
+        let p_pre = dev.new_render_pipeline(fn_quad, fn_pre, [.Rgba16Float], .None, 1u32, .Opaque, false)?
+        let p_down = dev.new_render_pipeline(fn_quad, fn_down, [.Rgba16Float], .None, 1u32, .Opaque, false)?
+        let p_up = dev.new_render_pipeline(fn_quad, fn_up, [.Rgba16Float], .None, 1u32, .Additive, false)?
+        let p_glare = dev.new_render_pipeline(fn_quad, fn_glare, [.Rgba16Float], .None, 1u32, .Additive, false)?
+        let p_comp = dev.new_render_pipeline(fn_quad, fn_comp, [.Rgba8Unorm], .None, 1u32, .Opaque, false)?
+        let dummy = dev.new_texture_2d_ex(1u64, 1u64, 1u32, 1u32, .Rgba16Float,
+            metal.TextureUsage { shader_read: true, shader_write: false, render_target: false }, .Shared)?
+        dummy.write([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        let three_corners = dev.new_buffer(16u64)?
+        three_corners.write_u16(0u64, [0u16, 1u16, 2u16])?
+        SharedGpu {
+            dev: move dev, q: move q,
+            clamp_s: move clamp_s, repeat_s: move repeat_s, tile_s: move tile_s,
+            ds_write: move ds_write, ds_behind: move ds_behind, ds_level: move ds_level, ds_ignore: move ds_ignore,
+            dummy: move dummy, three_corners: move three_corners,
+            p_pre: move p_pre, p_down: move p_down, p_up: move p_up, p_glare: move p_glare, p_comp: move p_comp,
+        }
+    } catch {
+        e => fail ShootError { message: "hdr-postfx metal: ${e.message}" }
+    }
+}
+
+priv struct StageErr {
+    stage: str
+    message: str
+}
+
+priv fn check_one_scene_inner(
+    gpu: SharedGpu,
+    e: bm_visual_craft.Entry,
+    scene: bm_gpu_plan.Scene,
+    root: str,
+    render_frame: bool,
+    mut h: StudyHandles,
+) needs { metal.MetalSys, std.sys.Fs } fails { StageErr } {
+    let study_wgsl = try { load_study_wgsl(scene, root, .None)? } catch {
+        ShootError { message } => fail StageErr { stage: "wgsl:load", message }
+    }
+    let (base_mod, base_info) = try { parse_and_validate_wgsl_strict(study_wgsl, scene.label)? } catch {
+        ShootError { message } => fail StageErr { stage: "wgsl:validate", message }
+    }
+
+    let fill_idx: Vec<u64> = []
+    for fi in 0u64..scene.fills.len() {
+        let f = scene.fills[fi]
+        let fkey = "${std.text.join(f.files, "|")}::${f.entry}"
+        let found: Option<u64> = .None
+        for ci in 0u64..h.fill_cache.len() {
+            if h.fill_cache[ci].key == fkey { found = .Some(ci) }
+        }
+        match found {
+            .Some(ci) => fill_idx.push(ci),
+            .None => {
+                let st_name = "fill:${f.entry}"
+                let f_wgsl = try { load_wgsl_files(f.files, root)? } catch {
+                    ShootError { message } => fail StageErr { stage: st_name, message }
+                }
+                let (fm, fi_info) = try { parse_and_validate_wgsl_strict(f_wgsl, st_name)? } catch {
+                    ShootError { message } => fail StageErr { stage: st_name, message }
+                }
+                let f_msl = try { translate_module_msl(fm, fi_info, [], st_name, true)? } catch {
+                    ShootError { message } => fail StageErr { stage: st_name, message }
+                }
+                if (try f_msl.entry_errors.get(f.entry)) is .Ok(err) {
+                    fail StageErr { stage: st_name, message: err }
+                }
+                let pipe_res = try {
+                    let flib = gpu.dev.new_library(f_msl.text)?
+                    defer { metal.Library.close(move flib) }
+                    let ffn = flib.new_function(f_msl.entry_names.get(f.entry) ?? f.entry)?
+                    defer { metal.Function.close(move ffn) }
+                    gpu.dev.new_pipeline(ffn)?
+                } catch {
+                    err => fail StageErr { stage: st_name, message: "metal compile: ${err.message}" }
+                }
+                let wg = f_msl.workgroups.get(f.entry) ?? (1u64, 1u64, 1u64)
+                fill_idx.push(h.fill_cache.len())
+                h.fill_cache.push(CachedFill {
+                    key: move fkey,
+                    pipe: move pipe_res,
+                    wg,
+                    size_slots: f_msl.size_slots.clone(),
+                })
+            }
+        }
+    }
+
+    let (w, ht) = check_size_240(e.size.0, e.size.1)
+    let hdr_usage = metal.TextureUsage { shader_read: true, shader_write: false, render_target: true }
+    let msaa_usage = metal.TextureUsage { shader_read: false, shader_write: false, render_target: true }
+
+    if render_frame {
+        try {
+            let pic_tex = gpu.dev.new_texture_2d_ex(w.to_u64(), ht.to_u64(), 1u32, 1u32, .Rgba16Float, hdr_usage, .Private)?
+            h.layers.push(LayerSlot { name: "", width: w, height: ht, tex: move pic_tex })
+            let glow_tex = gpu.dev.new_texture_2d_ex(w.to_u64(), ht.to_u64(), 1u32, 1u32, .R8Unorm, hdr_usage, .Private)?
+            h.layers.push(LayerSlot { name: "glow", width: w, height: ht, tex: move glow_tex })
+            for st in scene.stages {
+                if st.name.is_empty() { continue }
+                if find_layer_idx(h.layers, st.name).is_some() { continue }
+                let sw = if st.width > 0u32 { st.width } else { share(w, st.scale) }
+                let sh = if st.width > 0u32 { st.height } else { share(ht, st.scale) }
+                let lt = gpu.dev.new_texture_2d_ex(sw.to_u64(), sh.to_u64(), 1u32, 1u32, .Rgba16Float, hdr_usage, .Private)?
+                h.layers.push(LayerSlot { name: st.name.clone(), width: sw, height: sh, tex: move lt })
+            }
+        } catch {
+            err => fail StageErr { stage: "textures", message: "metal: ${err.message}" }
+        }
+    }
+
+    for si in 0u64..scene.stages.len() {
+        let st = scene.stages[si]
+        let sname = stage_label(st, si)
+        let has_depth = false
+        for d in st.draws { if d.depth != .Off { has_depth = true } }
+        let fmts: Vec<metal.TextureFormat> = if st.glow { [.Rgba16Float, .R8Unorm] } else { [.Rgba16Float] }
+        let depth_fmt: Option<metal.TextureFormat> = if has_depth { .Some(.Depth32Float) } else { .None }
+
+        let dcs: Vec<DrawCompiled> = []
+        for d in st.draws {
+            let draw_stage = "${sname}:${d.vs}/${d.fs}"
+            let ckey = constants_key(d.constants)
+            let lib_idx: Option<u64> = .None
+            for ci in 0u64..h.lib_cache.len() {
+                if h.lib_cache[ci].key == ckey { lib_idx = .Some(ci) }
+            }
+            let use_idx = match lib_idx {
+                .Some(ci) => ci,
+                .None => {
+                    let cm = try { translate_module_msl(base_mod, base_info, d.constants, draw_stage, true)? } catch {
+                        ShootError { message } => fail StageErr { stage: draw_stage, message }
+                    }
+                    let mlib = try { gpu.dev.new_library(cm.text)? } catch {
+                        err => fail StageErr { stage: draw_stage, message: "metal library: ${err.message}" }
+                    }
+                    let ni = h.lib_cache.len()
+                    h.lib_cache.push(CachedLib { key: move ckey, cm: move cm, lib: move mlib })
+                    ni
+                }
+            }
+            let cm_ref = h.lib_cache[use_idx].cm
+            if (try cm_ref.entry_errors.get(d.vs)) is .Ok(err) {
+                fail StageErr { stage: draw_stage, message: "entry ${d.vs}: ${err}" }
+            }
+            if (try cm_ref.entry_errors.get(d.fs)) is .Ok(err) {
+                fail StageErr { stage: draw_stage, message: "entry ${d.fs}: ${err}" }
+            }
+            let blends: Vec<metal.BlendMode> = if st.glow { [map_blend(d.blend), map_blend(d.glow)] } else { [map_blend(d.blend)] }
+            let pipe = try {
+                let fvs = h.lib_cache[use_idx].lib.new_function(cm_ref.entry_names.get(d.vs) ?? d.vs)?
+                defer { metal.Function.close(move fvs) }
+                let ffs = h.lib_cache[use_idx].lib.new_function(cm_ref.entry_names.get(d.fs) ?? d.fs)?
+                defer { metal.Function.close(move ffs) }
+                gpu.dev.new_render_pipeline_ex(fvs, ffs, fmts, depth_fmt, st.samples, blends, d.coverage)?
+            } catch {
+                err => fail StageErr { stage: draw_stage, message: "metal pipeline: ${err.message}" }
+            }
+            dcs.push(DrawCompiled { pipe: move pipe, size_slots: cm_ref.size_slots.clone() })
+        }
+
+        if render_frame {
+            let l_idx = find_layer_idx(h.layers, st.name) ?? 0u64
+            let sw = h.layers[l_idx].width
+            let sh = h.layers[l_idx].height
+            let (msaa_color, msaa_glow, depth_tex) = try {
+                let mc: Option<metal.Texture> = if st.samples > 1u32 {
+                    .Some(gpu.dev.new_texture_2d_ex(sw.to_u64(), sh.to_u64(), 1u32, st.samples, .Rgba16Float, msaa_usage, .Private)?)
+                } else { .None }
+                let mg: Option<metal.Texture> = if st.samples > 1u32 && st.glow {
+                    .Some(gpu.dev.new_texture_2d_ex(sw.to_u64(), sh.to_u64(), 1u32, st.samples, .R8Unorm, msaa_usage, .Private)?)
+                } else { .None }
+                let dt: Option<metal.Texture> = if has_depth {
+                    .Some(gpu.dev.new_texture_2d_ex(sw.to_u64(), sh.to_u64(), 1u32, st.samples, .Depth32Float, msaa_usage, .Private)?)
+                } else { .None }
+                (move mc, move mg, move dt)
+            } catch {
+                err => fail StageErr { stage: sname, message: "metal attachment: ${err.message}" }
+            }
+            h.stages_rt.push(StageRuntime {
+                layer_idx: l_idx,
+                msaa_color: move msaa_color,
+                msaa_glow: move msaa_glow,
+                depth_tex: move depth_tex,
+                has_depth,
+                draws: move dcs,
+            })
+        } else {
+            h.stages_rt.push(StageRuntime {
+                layer_idx: 0u64,
+                msaa_color: .None,
+                msaa_glow: .None,
+                depth_tex: .None,
+                has_depth,
+                draws: move dcs,
+            })
+        }
+    }
+
+    if !render_frame { return }
+
+    let data_sizes: Vec<u32> = []
+    let store_sizes: Vec<u32> = []
+    let rgba = try {
+        for raw in scene.data {
+            let alloc_sz = if raw.len() < 16u64 { 16u64 } else { raw.len() }
+            let buf = gpu.dev.new_buffer(alloc_sz)?
+            if !raw.is_empty() { buf.write(0u64, raw)? }
+            h.data_bufs.push(move buf)
+            data_sizes.push(raw.len().to_u32())
+        }
+        for sz in scene.stores {
+            let alloc_sz = if sz < 16u64 { 16u64 } else { sz }
+            let buf = gpu.dev.new_buffer(alloc_sz)?
+            let zeros: Vec<u8> = Vec.filled(alloc_sz, 0u8)
+            buf.write(0u64, zeros)?
+            h.store_bufs.push(move buf)
+            store_sizes.push(sz.to_u32())
+        }
+        for mesh in scene.meshes {
+            let alloc_sz = if mesh.len() * 2u64 < 16u64 { 16u64 } else { mesh.len() * 2u64 }
+            let buf = gpu.dev.new_buffer(alloc_sz)?
+            if !mesh.is_empty() { buf.write_u16(0u64, mesh)? }
+            h.mesh_bufs.push(move buf)
+        }
+        let storage_usage = metal.TextureUsage { shader_read: true, shader_write: true, render_target: false }
+        for t in scene.textures {
+            let fmt = map_tex_format(t.format) ?? .Rgba16Float
+            let mips = if t.mips > 0u32 { t.mips } else { 1u32 }
+            let tex = if t.volume {
+                gpu.dev.new_texture_3d(t.width.to_u64(), t.height.to_u64(), t.depth.to_u64(), mips, fmt, storage_usage, .Private)?
+            } else {
+                gpu.dev.new_texture_2d_ex(t.width.to_u64(), t.height.to_u64(), mips, 1u32, fmt, storage_usage, .Private)?
+            }
+            h.baked_texs.push(move tex)
+        }
+
+        for i in 0u64..scene.fills.len() {
+            let f = scene.fills[i]
+            let cf_i = fill_idx[i]
+            let fill_views: Vec<metal.Texture> = []
+            let cb_fill = gpu.q.new_command_buffer()?
+            defer { metal.CommandBuffer.close(move cb_fill) }
+            let cenc = cb_fill.compute_encoder()?
+            defer { metal.Encoder.close(move cenc) }
+            cenc.set_pipeline(h.fill_cache[cf_i].pipe)?
+            let slot_sizes: Map<u32, u32> = Map.new()
+            for r in f.reads {
+                match r {
+                    .Level { slot, texture, level } => {
+                        if texture < h.baked_texs.len() {
+                            let v = h.baked_texs[texture].new_view(level, 1u32)?
+                            cenc.set_texture(slot.to_u64(), v)?
+                            fill_views.push(move v)
+                        }
+                    }
+                    .Baked { slot, index } => {
+                        if index < h.baked_texs.len() { cenc.set_texture(slot.to_u64(), h.baked_texs[index])? }
+                    }
+                    .Data { slot, index } => {
+                        if index < h.data_bufs.len() {
+                            cenc.set_buffer(slot.to_u64(), h.data_bufs[index], 0u64)?
+                            let _ = slot_sizes.insert(slot, data_sizes[index])
+                        }
+                    }
+                    .Tile(slot) => { cenc.set_sampler(slot.to_u64(), gpu.tile_s)? }
+                }
+            }
+            if !h.fill_cache[cf_i].size_slots.is_empty() {
+                let sz_bytes = build_sizes_bytes(h.fill_cache[cf_i].size_slots, slot_sizes)
+                cenc.set_bytes(SIZES_BUFFER_SLOT.to_u64(), sz_bytes)?
+            }
+            let (gx, gy, gz) = f.groups
+            let (tx, ty, tz) = h.fill_cache[cf_i].wg
+            cenc.dispatch(gx.to_u64(), gy.to_u64(), gz.to_u64(), tx, ty, tz)?
+            cenc.end()?
+            cb_fill.commit()?
+            cb_fill.wait()?
+            for fv in fill_views { metal.Texture.close(move fv) }
+        }
+
+        let glow_idx = 1u64
+        let empty_u: [u8; 64] = [0u8; 64]
+        for si in 0u64..scene.stages.len() {
+            if !scene.stages[si].once { continue }
+            let parts = if scene.stages[si].parts > 1u32 { scene.stages[si].parts } else { 1u32 }
+            if parts > 1u32 {
+                for part in 0u32..parts {
+                    let cb_once = gpu.q.new_command_buffer()?
+                    defer { metal.CommandBuffer.close(move cb_once) }
+                    encode_stage(cb_once, scene, scene.stages[si], h.stages_rt[si], h.layers, glow_idx,
+                        h.data_bufs, data_sizes, h.store_bufs, store_sizes, h.mesh_bufs, gpu.three_corners, h.baked_texs,
+                        gpu.clamp_s, gpu.repeat_s, gpu.tile_s, gpu.ds_write, gpu.ds_behind, gpu.ds_level, gpu.ds_ignore, empty_u, .Some(part))?
+                    cb_once.commit()?
+                    cb_once.wait()?
+                }
+            } else {
+                let cb_once = gpu.q.new_command_buffer()?
+                defer { metal.CommandBuffer.close(move cb_once) }
+                encode_stage(cb_once, scene, scene.stages[si], h.stages_rt[si], h.layers, glow_idx,
+                    h.data_bufs, data_sizes, h.store_bufs, store_sizes, h.mesh_bufs, gpu.three_corners, h.baked_texs,
+                    gpu.clamp_s, gpu.repeat_s, gpu.tile_s, gpu.ds_write, gpu.ds_behind, gpu.ds_level, gpu.ds_ignore, empty_u, .None)?
+                cb_once.commit()?
+                cb_once.wait()?
+            }
+        }
+
+        let w0 = half(w); let h0 = half(ht)
+        let w1 = half(w0); let h1 = half(h0)
+        let w2 = half(w1); let h2 = half(h1)
+        let w3 = half(w2); let h3 = half(h2)
+        let w4 = half(w3); let h4 = half(h3)
+        let b0 = gpu.dev.new_texture_2d_ex(w0.to_u64(), h0.to_u64(), 1u32, 1u32, .Rgba16Float, hdr_usage, .Private)?
+        defer { metal.Texture.close(move b0) }
+        let b1 = gpu.dev.new_texture_2d_ex(w1.to_u64(), h1.to_u64(), 1u32, 1u32, .Rgba16Float, hdr_usage, .Private)?
+        defer { metal.Texture.close(move b1) }
+        let b2 = gpu.dev.new_texture_2d_ex(w2.to_u64(), h2.to_u64(), 1u32, 1u32, .Rgba16Float, hdr_usage, .Private)?
+        defer { metal.Texture.close(move b2) }
+        let b3 = gpu.dev.new_texture_2d_ex(w3.to_u64(), h3.to_u64(), 1u32, 1u32, .Rgba16Float, hdr_usage, .Private)?
+        defer { metal.Texture.close(move b3) }
+        let b4 = gpu.dev.new_texture_2d_ex(w4.to_u64(), h4.to_u64(), 1u32, 1u32, .Rgba16Float, hdr_usage, .Private)?
+        defer { metal.Texture.close(move b4) }
+        let copy = gpu.dev.new_texture_2d_ex(w.to_u64(), ht.to_u64(), 1u32, 1u32, .Rgba8Unorm, hdr_usage, .Shared)?
+        defer { metal.Texture.close(move copy) }
+
+        let uniforms = scene.look.uniforms(
+            e.opening.to_f32(), w, ht, 1.0f32,
+            e.dials[0].first.to_f32(), e.dials[1].first.to_f32(), e.dials[2].first.to_f32(),
+            e.id.to_f32(),
+        )
+        let cb = gpu.q.new_command_buffer()?
+        defer { metal.CommandBuffer.close(move cb) }
+        for si in 0u64..scene.stages.len() {
+            if scene.stages[si].once { continue }
+            encode_stage(cb, scene, scene.stages[si], h.stages_rt[si], h.layers, glow_idx,
+                h.data_bufs, data_sizes, h.store_bufs, store_sizes, h.mesh_bufs, gpu.three_corners, h.baked_texs,
+                gpu.clamp_s, gpu.repeat_s, gpu.tile_s, gpu.ds_write, gpu.ds_behind, gpu.ds_level, gpu.ds_ignore, uniforms, .None)?
+        }
+        let flags = look_flags(scene.look)
+        let pre_mask = if (flags & 2u32) != 0u32 { h.layers[glow_idx].tex } else { gpu.dummy }
+        let comp_mask = if (flags & 4u32) != 0u32 && (flags & 1u32) == 0u32 { h.layers[glow_idx].tex } else { gpu.dummy }
+        let p_pre_u = pass_params(w, ht, 1.0f32, 1.0f32)
+        run_post_pass(cb, gpu.p_pre, b0, .Clear, gpu.clamp_s, h.layers[0].tex, gpu.dummy, pre_mask, uniforms, p_pre_u)?
+        run_post_pass(cb, gpu.p_down, b1, .Clear, gpu.clamp_s, b0, gpu.dummy, gpu.dummy, uniforms, pass_params(w0, h0, 1.0f32, 1.0f32))?
+        run_post_pass(cb, gpu.p_down, b2, .Clear, gpu.clamp_s, b1, gpu.dummy, gpu.dummy, uniforms, pass_params(w1, h1, 1.0f32, 1.0f32))?
+        run_post_pass(cb, gpu.p_down, b3, .Clear, gpu.clamp_s, b2, gpu.dummy, gpu.dummy, uniforms, pass_params(w2, h2, 1.0f32, 1.0f32))?
+        run_post_pass(cb, gpu.p_down, b4, .Clear, gpu.clamp_s, b3, gpu.dummy, gpu.dummy, uniforms, pass_params(w3, h3, 1.0f32, 1.0f32))?
+        run_post_pass(cb, gpu.p_up, b3, .Load, gpu.clamp_s, b4, gpu.dummy, gpu.dummy, uniforms, pass_params(w4, h4, 1.15f32, UP_WEIGHTS[0]))?
+        run_post_pass(cb, gpu.p_up, b2, .Load, gpu.clamp_s, b3, gpu.dummy, gpu.dummy, uniforms, pass_params(w3, h3, 1.15f32, UP_WEIGHTS[1]))?
+        run_post_pass(cb, gpu.p_up, b1, .Load, gpu.clamp_s, b2, gpu.dummy, gpu.dummy, uniforms, pass_params(w2, h2, 1.15f32, UP_WEIGHTS[2]))?
+        run_post_pass(cb, gpu.p_up, b0, .Load, gpu.clamp_s, b1, gpu.dummy, gpu.dummy, uniforms, pass_params(w1, h1, 1.15f32, UP_WEIGHTS[3]))?
+        if scene.look.glare > 0.0f32 {
+            run_post_pass(cb, gpu.p_glare, b0, .Load, gpu.clamp_s, b1, gpu.dummy, gpu.dummy, uniforms, pass_params(w1, h1, 1.0f32, scene.look.glare, scene.look.glare_angle))?
+        }
+        run_post_pass(cb, gpu.p_comp, copy, .Clear, gpu.clamp_s, h.layers[0].tex, b0, comp_mask, uniforms, p_pre_u)?
+        cb.commit()?
+        cb.wait()?
+        let out: Vec<u8> = Vec.filled(w.to_u64() * ht.to_u64() * 4u64, 0u8)
+        copy.read(mut out)?
+        move out
+    } catch {
+        err => fail StageErr { stage: "render (${w}x${ht})", message: "metal: ${err.message}" }
+    }
+
+    if is_single_color_rgba(rgba) is .Some((r0, g0, b0)) {
+        fail StageErr {
+            stage: "frame (${w}x${ht} @ t=${e.opening})",
+            message: "frame is one single colour rgb(${r0},${g0},${b0})",
+        }
+    }
+}
+
+priv fn check_one_scene(
+    gpu: SharedGpu,
+    e: bm_visual_craft.Entry,
+    scene: bm_gpu_plan.Scene,
+    root: str,
+    render_frame: bool,
+) needs { metal.MetalSys, std.sys.Fs } fails { StageErr } {
+    let h = StudyHandles {}
+    let res = try check_one_scene_inner(gpu, e, scene, root, render_frame, mut h)
+    close_study_handles(move h)
+    res?
+}
+
+pub fn check_all_studies(root: str) -> CheckSummary needs { metal.MetalSys, std.sys.Clock, std.sys.Fs } {
+    let t0 = std.time.Timer.start()
+    let entries = bm_visual_craft.catalogue()
+    let issues: Vec<CheckIssue> = []
+    let notes: Vec<str> = []
+    let rendered = 0u64
+    let compiled_only = 0u64
+    let parsed_only = 0u64
+    let skipped = 0u64
+    let failed = 0u64
+
+    let gpu_res = try init_shared_gpu(root)
+    let gpu = match gpu_res {
+        .Ok(g) => g,
+        .Err(ShootError { message }) => {
+            issues.push(CheckIssue { study_id: 0u32, number: "00", name: "hdr-postfx", stage: "hdr-postfx", message })
+            return CheckSummary {
+                total: entries.len(),
+                rendered: 0u64, compiled_only: 0u64, parsed_only: 0u64, skipped: 0u64, failed: 1u64,
+                total_ms: t0.elapsed_ns().to_f64() / 1_000_000.0,
+                issues: move issues,
+                notes: move notes,
+            }
+        }
+    }
+    defer { close_shared_gpu(move gpu) }
+
+    for e in entries {
+        let .Some(scene) = bm_visual_craft.study_scene(e.id) else {
+            skipped += 1u64
+            notes.push("SKIP  #${e.number} (id=${e.id} ${e.name}): custom Work study (no Scene exposed)")
+            continue
+        }
+        if e.id == ID_ASCENSION || e.id == ID_CLOCK {
+            let parse_res = try {
+                let wgsl = load_study_wgsl(scene, root, .None)?
+                parse_wgsl_syntax_only(wgsl, scene.label)?
+            }
+            match parse_res {
+                .Ok(_) => {
+                    parsed_only += 1u64
+                    let why = check_study_support(e.id) ?? "bnaga IR limitation"
+                    notes.push("PARSE #${e.number} (id=${e.id} ${e.name}): WGSL parsed only (${why})")
+                }
+                .Err(ShootError { message }) => {
+                    failed += 1u64
+                    issues.push(CheckIssue { study_id: e.id, number: e.number.clone(), name: e.name.clone(), stage: "wgsl:parse", message })
+                }
+            }
+            continue
+        }
+        let reason = check_study_support(e.id)
+        let render_frame = reason.is_none()
+        match try check_one_scene(gpu, e, scene, root, render_frame) {
+            .Ok(_) => {
+                if render_frame {
+                    rendered += 1u64
+                } else {
+                    compiled_only += 1u64
+                    notes.push("COMP  #${e.number} (id=${e.id} ${e.name}): all stages validated & compiled (frame skipped: ${reason ?? ""})")
+                }
+            }
+            .Err(StageErr { stage, message }) => {
+                failed += 1u64
+                issues.push(CheckIssue { study_id: e.id, number: e.number.clone(), name: e.name.clone(), stage, message })
+            }
+        }
+    }
+
+    CheckSummary {
+        total: entries.len(),
+        rendered,
+        compiled_only,
+        parsed_only,
+        skipped,
+        failed,
+        total_ms: t0.elapsed_ns().to_f64() / 1_000_000.0,
+        issues: move issues,
+        notes: move notes,
+    }
+}

@@ -66,6 +66,11 @@ enum {
     BM_BLEND_ALPHA = 1,
     BM_BLEND_PREMULTIPLIED_ALPHA = 2,
     BM_BLEND_ADDITIVE = 3,
+    BM_BLEND_COVER = 4,
+    BM_BLEND_TINT = 5,
+    BM_BLEND_SHADE = 6,
+    BM_BLEND_PEAK = 7,
+    BM_BLEND_STRAIGHT = 8,
 };
 
 enum {
@@ -305,6 +310,14 @@ int32_t bm_device_new_texture_2d_ex(
     uint32_t mip_levels, uint32_t sample_count,
     uint32_t format, uint32_t usage, uint32_t storage,
     uint64_t *out_texture);
+int32_t bm_device_new_texture_3d(
+    uint64_t device,
+    uint64_t width, uint64_t height, uint64_t depth,
+    uint32_t mip_levels,
+    uint32_t format, uint32_t usage, uint32_t storage,
+    uint64_t *out_texture);
+int32_t bm_texture_new_view(
+    uint64_t texture, uint32_t base_mip, uint32_t mip_count, uint64_t *out_view);
 uint64_t bm_texture_mip_levels(uint64_t texture);
 uint64_t bm_texture_sample_count(uint64_t texture);
 int32_t bm_texture_replace_region(
@@ -326,6 +339,12 @@ int32_t bm_device_new_sampler_ex(
     uint32_t address_s, uint32_t address_t,
     uint32_t max_anisotropy,
     uint64_t *out_sampler);
+int32_t bm_device_new_sampler_3d(
+    uint64_t device,
+    uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,
+    uint32_t address_s, uint32_t address_t, uint32_t address_r,
+    uint32_t max_anisotropy,
+    uint64_t *out_sampler);
 
 // Depth/stencil state & render pipelines
 int32_t bm_device_new_depth_stencil_state(
@@ -336,6 +355,14 @@ int32_t bm_device_new_render_pipeline(
     const uint32_t *color_formats, size_t color_count,
     uint32_t depth_format, uint32_t sample_count,
     uint32_t blend_mode, int32_t alpha_to_coverage,
+    uint64_t *out_pipeline);
+int32_t bm_device_new_render_pipeline_ex(
+    uint64_t device,
+    uint64_t vs_fn, uint64_t fs_fn,
+    const uint32_t *color_formats, size_t color_count,
+    uint32_t depth_format, uint32_t sample_count,
+    const uint32_t *blend_modes, size_t blend_count,
+    int32_t alpha_to_coverage,
     uint64_t *out_pipeline);
 
 // Render pass & render command encoder
@@ -359,11 +386,21 @@ int32_t bm_render_set_vertex_bytes(uint64_t encoder, uint64_t index, const uint8
 int32_t bm_render_set_fragment_bytes(uint64_t encoder, uint64_t index, const uint8_t *src, size_t len);
 int32_t bm_render_set_fragment_texture(uint64_t encoder, uint64_t index, uint64_t texture);
 int32_t bm_render_set_fragment_sampler(uint64_t encoder, uint64_t index, uint64_t sampler);
+int32_t bm_render_set_vertex_texture(uint64_t encoder, uint64_t index, uint64_t texture);
+int32_t bm_render_set_vertex_sampler(uint64_t encoder, uint64_t index, uint64_t sampler);
+int32_t bm_render_set_front_facing_winding(uint64_t encoder, uint32_t winding);
 int32_t bm_render_draw(
     uint64_t encoder, uint32_t prim_type, uint64_t vertex_start, uint64_t vertex_count, uint64_t instance_count);
+int32_t bm_render_draw_instanced(
+    uint64_t encoder, uint32_t prim_type, uint64_t vertex_start, uint64_t vertex_count,
+    uint64_t instance_count, uint64_t base_instance);
 int32_t bm_render_draw_indexed(
     uint64_t encoder, uint32_t prim_type, uint64_t index_count, uint32_t index_type,
     uint64_t index_buffer, uint64_t index_buffer_offset, uint64_t instance_count);
+int32_t bm_render_draw_indexed_instanced(
+    uint64_t encoder, uint32_t prim_type, uint64_t index_count, uint32_t index_type,
+    uint64_t index_buffer, uint64_t index_buffer_offset,
+    uint64_t instance_count, int64_t base_vertex, uint64_t base_instance);
 int32_t bm_render_end(uint64_t encoder);
 
 // CAMetalLayer swapchain (headless-safe)
