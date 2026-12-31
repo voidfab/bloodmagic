@@ -278,6 +278,32 @@ function renderWebGPU() {
   q.submit([enc.finish()]);
 }
 
+// The sign of a series in the legend, in the same pattern as in the chart.
+function swatch(ctx, x, y, color, kind) {
+  ctx.fillStyle = ctx.strokeStyle = color;
+  if (kind === "hollow") { ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y - 2.5, 6, 5); return; }
+  if (kind === "hatch") { hatch(ctx, x, y - 3, 7, 6, color, 3); return; }
+  if (kind === "solid") { ctx.fillRect(x, y - 3, 7, 6); return; }
+  const [weight, dash] = kind;
+  ctx.lineWidth = weight;
+  ctx.setLineDash(dash);
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 8, y); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function hatch(ctx, x, y, w, h, color, step) {
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  ctx.fillStyle = ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.34; ctx.fillRect(x, y, w, h); ctx.globalAlpha = 1;
+  ctx.lineWidth = step * 0.35;
+  ctx.beginPath();
+  for (let d = Math.floor((x + y) / step) * step; d < x + y + w + h; d += step) { ctx.moveTo(d - y, y); ctx.lineTo(d - y - h, y + h); }
+  ctx.stroke();
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  ctx.restore();
+}
+
 function renderCanvas2DFallback() {
   const ctx = app.ctx2d;
   if (!ctx) return;
@@ -349,9 +375,9 @@ function renderCanvas2DFallback() {
       ctx.fill();
 
       const series = [
-        [2, pal.tok, 1.4, []],
-        [1, pal.gpu, 1.5, []],
-        [0, pal.req, 2.1, []],
+        [2, pal.tok, 0.9, []],
+        [1, pal.gpu, 1.9, []],
+        [0, pal.req, 2.6, []],
         [3, pal.ema, 1.3, [5, 4]]
       ];
       for (const [off, col, lw, dash] of series) {
@@ -403,7 +429,12 @@ function renderCanvas2DFallback() {
         const vh = (vol / vmax) * (p.ph * 0.22);
         ctx.fillStyle = col;
         ctx.globalAlpha = 0.24;
+        if (bull > 0.5) ctx.globalAlpha = 0.06;
         ctx.fillRect(cx - bw * 0.5, p.py + p.ph - vh, bw, vh);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1;
+        ctx.globalAlpha = 0.36;
+        if (bull > 0.5) ctx.strokeRect(cx - bw * 0.5 + 0.5, p.py + p.ph - vh + 0.5, bw - 1, vh);
         ctx.globalAlpha = 1;
 
         ctx.strokeStyle = col;
@@ -414,6 +445,12 @@ function renderCanvas2DFallback() {
         const bh = Math.max(2, Math.abs(toY(cl) - toY(op)));
         ctx.fillStyle = col;
         ctx.fillRect(cx - bw * 0.48, yt, bw * 0.96, bh);
+        // Hollow when it rises.
+        const rim = Math.max(0.7, Math.min(1.4, bw * 0.18));
+        if (bull > 0.5 && bh > rim * 2) {
+          ctx.fillStyle = pal.plotBg;
+          ctx.fillRect(cx - bw * 0.48 + rim, yt + rim, bw * 0.96 - rim * 2, bh - rim * 2);
+        }
       }
 
       // EMA-12
@@ -462,7 +499,13 @@ function renderCanvas2DFallback() {
           const yTop = p.py + (1 - (val - ymin) / yspan) * p.ph;
           const yPk = p.py + (1 - (pk - ymin) / yspan) * p.ph;
           ctx.fillStyle = cols[s];
-          ctx.fillRect(bx, yTop, bw, p.py + p.ph - yTop);
+          const tall = p.py + p.ph - yTop;
+          if (s === 0) ctx.fillRect(bx, yTop, bw, tall);
+          else if (s === 1) hatch(ctx, bx, yTop, bw, tall, cols[s], 6);
+          else {
+            ctx.globalAlpha = 0.16; ctx.fillRect(bx, yTop, bw, tall); ctx.globalAlpha = 1;
+            ctx.strokeStyle = cols[s]; ctx.lineWidth = 1.3; ctx.strokeRect(bx + 0.65, yTop + 0.65, bw - 1.3, tall);
+          }
           if (pk > val + 0.6) {
             ctx.fillStyle = pal.ema;
             ctx.fillRect(bx, yPk - 1, bw, 2);
@@ -676,18 +719,27 @@ function drawOverlay() {
         ctx.textAlign = k === 0 ? "left" : k === divisions ? "right" : "center";
         ctx.fillText(secAgo < 0.05 ? "NOW" : `-${secAgo.toFixed(1)}s`, p.px + u * p.pw, xLabelY);
       }
+      // Each line has its name where it ends.
+      const at = Math.max(0, Math.min(255, xmax * 255)), i0 = Math.floor(at), i1 = Math.min(255, i0 + 1);
+      const ends = [[0, "REQ", pal.req], [1, "GPU", pal.gpu], [2, "TOK", pal.tok], [3, "EMA", pal.ema]].map(([k, name, c]) => {
+        const v = stream[i0 * 4 + k] + (stream[i1 * 4 + k] - stream[i0 * 4 + k]) * (at - i0);
+        return { name, c, y: p.py + Math.max(0, Math.min(1, 1 - (v - ticks[0]) / Math.max(0.001, ticks[1] - ticks[0]))) * p.ph };
+      }).sort((a, b) => a.y - b.y);
+      ends.forEach((e, i) => { if (i) e.y = Math.max(e.y, ends[i - 1].y + 10); });
+      for (let i = 3, low = p.py + p.ph; i >= 0; i--, low -= 10) ends[i].y = Math.min(ends[i].y, low);
+      ctx.textAlign = "left";
+      for (const e of ends) { ctx.fillStyle = e.c; ctx.fillText(e.name, p.px + p.pw + 5, e.y); }
       // Inline series legend bottom-left
       const ly = p.cy + p.ch - 9;
       const items = [
-        [pal.req, "REQ/S"], [pal.gpu, "GPUx100"], [pal.tok, "TOK/S"], [pal.ema, "EMA"]
+        [pal.req, "REQ/S", [4, []]], [pal.gpu, "GPUx100", [2, []]], [pal.tok, "TOK/S", [1, []]], [pal.ema, "EMA", [1.6, [3, 2]]]
       ];
       let lx = p.px;
       ctx.textAlign = "left";
       ctx.font = `400 10px ${fontMono}`;
-      for (const [c, lbl] of items) {
+      for (const [c, lbl, kind] of items) {
         if (lx + 47 > p.cx + p.cw) break;
-        ctx.fillStyle = c;
-        ctx.fillRect(lx, ly - 3, 7, 6);
+        swatch(ctx, lx, ly, c, kind);
         ctx.fillStyle = pal.muted;
         ctx.fillText(lbl, lx + 10, ly);
         lx += 58;
@@ -702,15 +754,14 @@ function drawOverlay() {
       }
       const ly = p.cy + p.ch - 9;
       const items = [
-        [pal.bull, "BULL"], [pal.bear, "BEAR"], [pal.gpu, "EMA-12"], [pal.muted, "VOL"]
+        [pal.bull, "BULL", "hollow"], [pal.bear, "BEAR", "solid"], [pal.gpu, "EMA-12", [2, []]], [pal.muted, "VOL", "solid"]
       ];
       let lx = p.px;
       ctx.textAlign = "left";
       ctx.font = `400 10px ${fontMono}`;
-      for (const [c, lbl] of items) {
+      for (const [c, lbl, kind] of items) {
         if (lx + 47 > p.cx + p.cw) break;
-        ctx.fillStyle = c;
-        ctx.fillRect(lx, ly - 3, 7, 6);
+        swatch(ctx, lx, ly, c, kind);
         ctx.fillStyle = pal.muted;
         ctx.fillText(lbl, lx + 10, ly);
         lx += 54;
@@ -725,15 +776,14 @@ function drawOverlay() {
       }
       const ly = p.cy + p.ch - 9;
       const items = [
-        [pal.req, "P50"], [pal.gpu, "P95"], [theme === 0 ? pal.bull : pal.bear, "P99"], [pal.ema, "PEAK"]
+        [pal.req, "P50", "solid"], [pal.gpu, "P95", "hatch"], [theme === 0 ? pal.bull : pal.bear, "P99", "hollow"], [pal.ema, "PEAK", [2, []]]
       ];
       let lx = p.px;
       ctx.textAlign = "left";
       ctx.font = `400 10px ${fontMono}`;
-      for (const [c, lbl] of items) {
+      for (const [c, lbl, kind] of items) {
         if (lx + 47 > p.cx + p.cw) break;
-        ctx.fillStyle = c;
-        ctx.fillRect(lx, ly - 3, 7, 6);
+        swatch(ctx, lx, ly, c, kind);
         ctx.fillStyle = pal.muted;
         ctx.fillText(lbl, lx + 10, ly);
         lx += 48;
