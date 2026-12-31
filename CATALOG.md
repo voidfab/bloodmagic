@@ -703,6 +703,7 @@
 | [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
 | [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
+| [`bm_mesh_light`](tools/bm_mesh_light/) | Tool | Thin a finished mesh to what its picture needs and pack it for a page |
 | [`bm_threshold_data`](tools/bm_threshold_data/) | Tool | Register USGS terrain and community street geometry at the Grand Canyon depot |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
 | [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Optimize and shrink freestanding WebAssembly modules in pure Blood |
