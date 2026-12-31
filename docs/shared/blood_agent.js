@@ -83,8 +83,9 @@ function openPin(canvas, contact, reduced) {
 }
 
 export function openAgent({ api, id, canvas, contact, reduced, after }) {
-  let page, reader, loading, clock, closed = false;
-  const waits = new Set();
+  let page, reader, loading, clock, looked = 0, closed = false;
+  // Who waits for an act, and the acts that have not ended. A person sees the end also if no agent waits for it.
+  const waits = new Set(), running = new Set();
   // The numbers are those of bm_surface.Host.agent and bm_agent_control.Reader.ask.
   const [RECORD, ROWS, WORK, MARK, PAUSE, PIN] = [1, 2, 3, 4, 5, 6];
   const [READ, LIST, TELL, LINE, OUTCOME, STANDS, SHOW, WORKED, HISTORY] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -106,11 +107,17 @@ export function openAgent({ api, id, canvas, contact, reduced, after }) {
     // A brace begins an answer. Everything else is an act for the page.
     if (said[0] !== 123) said = reader(WORKED, tell(WORK, 0, said), "", tell(RECORD));
     show();
-    return JSON.parse(decoder.decode(said));
+    said = JSON.parse(decoder.decode(said));
+    if (said.seq && said.state !== "ended") running.add(said.seq);
+    return said;
   }
   // Called after each frame, and by the clock below while the tab is hidden.
   function turn() {
     let ended = false;
+    if (running.size && performance.now() >= looked + 100) {
+      looked = performance.now();
+      for (const seq of running) if (ask(OUTCOME, seq)) { running.delete(seq); ended = true; }
+    }
     for (const w of waits) {
       const said = ask(OUTCOME, w.seq);
       if (said) w.done(JSON.parse(said));
@@ -169,7 +176,7 @@ export function openAgent({ api, id, canvas, contact, reduced, after }) {
   }
   return {
     turn(changed) {
-      if (waits.size) turn();
+      if (waits.size || running.size) turn();
       if (page && (changed || place)) look(changed);
     },
     // Only the page calls this, for a person. It is not part of what agents get.
