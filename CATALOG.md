@@ -1,6 +1,6 @@
 # Package catalog
 
-494 libraries and 26 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+494 libraries and 28 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -667,7 +667,7 @@
 
 ## Integration and tools
 
-28 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+30 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -685,6 +685,8 @@
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
 | [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Make a sound from text, hold it against a target, and see what an ear would notice |
+| [`bm_fit`](tools/bm_fit/) | Tool | Check a made sound against real recordings and point out where it sounds synthetic |
+| [`bm_score`](tools/bm_score/) | Tool | Write one time table for a picture and its sound, as WGSL and Blood |
 | [`bm_spiral_music_cli`](tools/bm_spiral_music_cli/) | Tool | Write one round of the spiral's music as a WAV file |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_task`](tools/bm_task/) | Tool | Runs our saved commands, so people, agents and GitHub all run the same ones |
