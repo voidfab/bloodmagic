@@ -1019,17 +1019,19 @@ function drawHealthPanel(ctx, snap, sparkHistory, hoverHit) {
     ctx.fillText(`${e.temp_c.toFixed(1)}°`, 548, ry + 33);
 
     // Sparkline
-    const sp = sparkHistory[i] || [e.temp_c];
+    const sp = sparkHistory[i];
     const sx = 638, sy = ry + 14, sw = 148, sh = 36;
     ctx.fillStyle = "rgba(0,0,0,0.28)";
     ctx.fillRect(sx, sy, sw, sh);
-    if (sp.length > 1) {
+    {
+      // The newest reading is at the right. Until there are enough, the left stays empty.
+      const pxAt = (k) => sx + ((SPARK_CAP - sp.length + k) / (SPARK_CAP - 1)) * sw;
       let lo = Math.min(...sp) - 1.5;
       let hi = Math.max(...sp) + 1.5;
       if (hi - lo < 4) { lo -= 2; hi += 2; }
       ctx.beginPath();
       for (let k = 0; k < sp.length; k++) {
-        const px = sx + (k / (sp.length - 1)) * sw;
+        const px = pxAt(k);
         const py = sy + sh - ((sp[k] - lo) / (hi - lo)) * sh;
         if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
       }
@@ -1037,7 +1039,7 @@ function drawHealthPanel(ctx, snap, sparkHistory, hoverHit) {
       ctx.lineWidth = 1.8;
       ctx.stroke();
       ctx.lineTo(sx + sw, sy + sh);
-      ctx.lineTo(sx, sy + sh);
+      ctx.lineTo(pxAt(0), sy + sh);
       ctx.closePath();
       ctx.fillStyle = statusFill(e.status);
       ctx.fill();
@@ -1800,14 +1802,8 @@ async function boot() {
   let logQuery = "";
   let logSearchFocused = false;
 
-  // Sparkline history seeded gently from initial WASM entity temps
-  const sparkHistory = snap.health.entities.map((e) => {
-    const arr = [];
-    for (let k = 0; k < SPARK_CAP; k++) {
-      arr.push(e.temp_c + Math.sin(k * 0.75 + e.uptime_s) * 0.9 - (SPARK_CAP - 1 - k) * 0.08);
-    }
-    return arr;
-  });
+  // Each line begins with the one reading there is.
+  const sparkHistory = snap.health.entities.map((e) => [e.temp_c]);
   let lastSparkMs = snap.now_ms;
 
   // View state synced directly from WASM snap.mode: "primary" | "overview" (swivel 3D Arc) | "wasm" (bookmark/inspect)

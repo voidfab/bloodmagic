@@ -336,8 +336,9 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Draw curves back-to-front with analytic AA & outer glow
-    col = draw_curve_aa(col, pal.c_tok, plot_y, y_tok, d_tok, 1.15, 0.16);
-    col = draw_curve_aa(col, pal.c_gpu, plot_y, y_gpu, d_gpu, 1.25, 0.18);
+    // The weights differ, so that no line is told from another by its hue alone.
+    col = draw_curve_aa(col, pal.c_tok, plot_y, y_tok, d_tok, 0.55, 0.16);
+    col = draw_curve_aa(col, pal.c_gpu, plot_y, y_gpu, d_gpu, 1.45, 0.18);
     col = draw_curve_aa(col, pal.c_req, plot_y, y_req, d_req, 1.65, 0.30);
 
     // Crisp dashed EMA curve
@@ -415,7 +416,8 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     let vol_hw = clamp(bar_spacing_px * 0.36, 1.5, 16.0);
     if (dx_px <= vol_hw && (plot_h_px - plot_y) <= vol_h) {
       let va = select(0.22, 0.42, is_hov_bar);
-      col = mix(col, c_col, va);
+      let rim = dx_px > vol_hw - 1.0 || (plot_h_px - plot_y) > vol_h - 1.0;
+      col = mix(col, c_col, select(va, select(va * 0.25, va * 1.6, rim), is_bull));
     }
 
     // OHLC Wick + Beveled Candle Body
@@ -433,7 +435,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
       col = mix(col, c_col, wa * 0.92);
     }
 
-    // Candle body
+    // Candle body: hollow when it rises, filled when it falls
     let body_min_h = max(body_bot - body_top, 1.8);
     let b_bot = body_top + body_min_h;
     if (plot_y >= body_top && plot_y <= b_bot && dx_px <= body_hw) {
@@ -445,6 +447,10 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
         bcol = pal.c_ema;
       } else if (edge_y < 1.0 && plot_y - body_top < 1.2) {
         bcol = mix(bcol, vec3<f32>(1.0), 0.25);
+      }
+      let rim = clamp(body_hw * 0.36, 0.7, 1.4);
+      if (is_bull && edge_x > rim && edge_y > rim) {
+        bcol = pal.plot_bg;
       }
       col = bcol;
     }
@@ -521,6 +527,12 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
           let edge_r = (0.90 - in_sub) * (plot_w_px / 30.0);
           if (is_hov_bar && (edge_l < 1.3 || edge_r < 1.3 || (plot_y - y_top) < 1.5)) {
             shade = pal.c_ema;
+          }
+          // P50 is solid, P95 is hatched, P99 is an outline.
+          if (sub > 0u && edge_l > 1.3 && edge_r > 1.3 && plot_y - y_top > 1.5) {
+            var fill = 0.16;
+            if (sub == 1u) { fill = select(0.34, 1.0, fract((plot_x + plot_y) / 6.0) < 0.5); }
+            shade = mix(pal.plot_bg, shade, fill);
           }
           col = shade;
         }
