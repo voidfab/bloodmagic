@@ -4,6 +4,7 @@
 
 @group(0) @binding(0) var out_now: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(1) var out_then: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> band: vec4<u32>; // x is the first row of this part
 const SHELL = vec4<f32>(-24.4, 6.0, 24.4, 79.7);
 const SEED = vec2<f32>(21.0, 40.0);
 
@@ -71,8 +72,9 @@ fn air(d: vec3<f32>, s: vec4<f32>) -> vec3<f32> {
 }
 // Both hours in one go, so that every cloud is the same cloud.
 @compute @workgroup_size(8, 8)
-fn cs_sky(@builtin(global_invocation_id) id: vec3<u32>) {
-  let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(textureDimensions(out_now));
+fn cs_sky(@builtin(global_invocation_id) local: vec3<u32>) {
+  let id = vec2<u32>(local.x, local.y + band.x);
+  let uv = (vec2<f32>(id) + 0.5) / vec2<f32>(textureDimensions(out_now));
   let sh = vec2<f32>(mix(SHELL.x, SHELL.z, uv.x), mix(SHELL.w, SHELL.y, uv.y));
   let d = normalize(vec3<f32>(sh, -71.0) - vec3<f32>(0.0, 7.0, 0.0));
   let L = array<vec4<f32>, 2>(vec4<f32>(-0.86, 0.40, -0.18, 0.0), vec4<f32>(0.86, 0.20, -0.28, 1.0));
@@ -108,6 +110,6 @@ fn cs_sky(@builtin(global_invocation_id) id: vec3<u32>) {
       c[k] = mix(c[k], sunny * 0.62 * ph * (0.55 + 0.45 * exp(-o * 0.4)) + above * 0.30, a0 * 0.62);
     }
   }
-  textureStore(out_now, id.xy, vec4<f32>(c[0], 1.0));
-  textureStore(out_then, id.xy, vec4<f32>(c[1], 1.0));
+  textureStore(out_now, id, vec4<f32>(c[0], 1.0));
+  textureStore(out_then, id, vec4<f32>(c[1], 1.0));
 }
