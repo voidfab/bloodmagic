@@ -1033,6 +1033,24 @@ fn drag(mut dial:bm_path_dial.Dial,
 }`
   },
   {
+    id: "control_bench",
+    cmdId: 100,
+    name: "Control Bench",
+    primitive: "bm_surface_motion + bm_toast_sheet",
+    wasmSize: "702 KB",
+    wasmBytes: "718,956 B",
+    summary: "Controls · Movement and sound",
+    metrics: [["Controls", "05"], ["Sides", "Today / New"]],
+    wgslLines: "Button · Switch · Slider · Toast · Line chart",
+    href: "./web_control_bench/",
+    tagline: "Press, drag and change your mind halfway. Five controls stand beside the versions you use today, with a switch for their sounds.",
+    guarantees: "Every movement can be interrupted · Keyboard and touch · Reduced motion",
+    code: `fn frame(mut key:bm_motion_choreo.ButtonTrack,now:f64,reduced:bool) -> bool {
+    key.advance(now,reduced)
+    !key.still()
+}`
+  },
+  {
     id: "motion_workshop",
     cmdId: 97,
     name: "Motion Desk",
