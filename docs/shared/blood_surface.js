@@ -1079,6 +1079,14 @@ async function run() {
     canvas.addEventListener("blur", () => up());
     addEventListener("blur", () => up());
   }
+  // Optional: front hears whether the window has the keyboard, once at the start and then whenever that changes.
+  // A window without it can still be in view, beside another one.
+  if (api.front) {
+    let was;
+    const tell = () => { const on = document.hasFocus(); if (on !== was) api.front(id, was = on); };
+    tell();
+    for (const event of ["focus", "blur"]) addEventListener(event, tell);
+  }
   input?.addEventListener("beforeinput", e => {
     if (e.inputType === "deleteContentBackward" && !e.isComposing) {
       e.preventDefault();
