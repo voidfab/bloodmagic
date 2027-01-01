@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// PostIndustrial Vision / CV I/O, Fast 60 FPS HDR Grading & DaVinci Scope Analyzers
+// PostIndustrial Vision / CV I/O, Fast 60 FPS HDR Grading & Scope Analyzers
 
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 const MAX_W = 384;
@@ -27,7 +27,7 @@ for (let i = 0; i < LIN_LUT_SIZE; i++) {
 
 const linToSrgbByte = (l) => LIN_TO_SRGB[clamp((l * (LIN_LUT_SIZE - 1) + 0.5) | 0, 0, LIN_LUT_SIZE - 1)];
 
-// Uncharted 2 (Hable) helper
+// Hable helper
 function hablePartial(x) {
   return ((x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.5) + 0.06)) - 0.004 / 0.06;
 }
@@ -173,6 +173,14 @@ export class CameraFeed {
     }
   }
 
+  // "live", "lost" when the camera is gone, "silent" while it sends no pictures, or "off".
+  get state() {
+    if (!this.active) return "off";
+    const track = this.stream?.getVideoTracks?.()[0];
+    if (!track) return "live";
+    return track.readyState === "ended" ? "lost" : track.muted ? "silent" : "live";
+  }
+
   async toggle() {
     if (this.active || this.stream) {
       if (this.stream && typeof this.stream.getTracks === "function") {
@@ -229,7 +237,8 @@ export class CameraFeed {
   }
 
   grabFrame() {
-    if (!this.active || !this.video || !this.ctx || !this.canvas) return null;
+    // A camera that is gone gives black. The last true picture stays instead.
+    if (this.state !== "live" || !this.video || !this.ctx || !this.canvas) return null;
     const vw = this.video.videoWidth || 0;
     const vh = this.video.videoHeight || 0;
     if (this.video.readyState < 2 || vw <= 0 || vh <= 0) return null;
@@ -267,7 +276,7 @@ export function gradeRgbaFrame(srcRgba, width, height, opts = {}) {
 
   const byteLen = totalPx * 4;
 
-  // Fast 256-entry LUT path for 1D channel operators (Reinhard, ReinhardExt, ACES, Uncharted2)
+  // Fast 256-entry LUT path for 1D channel operators (Reinhard, ReinhardExt, ACES, Hable)
   if (operator !== 3) {
     const lut = CHANNEL_LUT;
     for (let i = 0; i < 256; i++) {
@@ -335,7 +344,7 @@ export function gradeRgbaFrame(srcRgba, width, height, opts = {}) {
   return out;
 }
 
-export function computeDaVinciScopes(rgba, width, height, cols = 96, bins = 96) {
+export function computeScopes(rgba, width, height, cols = 96, bins = 96) {
   const c = Math.max(8, cols | 0);
   const b = Math.max(8, bins | 0);
   const gridLen = c * b;

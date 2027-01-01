@@ -128,7 +128,7 @@ function drawCrosshairBox(ctx, rect, ptrX, ptrY, lines) {
 }
 
 // ============================================================================
-// MODE 0: 3D DOLBY 7.1.4 SOUNDFIELD DOME + BINAURAL IR + FOA ACN/SN3D MATRIX
+// MODE 0: 3D 7.1.4 SOUNDFIELD DOME + BINAURAL IR + FOA ACN/SN3D MATRIX
 // ============================================================================
 const SPEAKERS_714 = [
   { id: "C", az: 0, h: 0 },
@@ -164,10 +164,10 @@ export function drawHrtfDomeStage(ctx, w, h, state = {}) {
   const rightW = Math.max(180, w - rightX - pad);
   const fullH = Math.max(180, h - pad * 2);
 
-  // LEFT: DOLBY 7.1.4 SOUNDFIELD DOME + ELEVATION ARC
+  // LEFT: 7.1.4 SOUNDFIELD DOME + ELEVATION ARC
   const domeInner = drawPanelFrame(
     ctx, pad, pad, leftW, fullH,
-    "SOUNDFIELD DOME · DOLBY 7.1.4 + WOODWORTH HRTF",
+    "SOUNDFIELD DOME · 7.1.4 + WOODWORTH HRTF",
     { text: ok ? `AZ ${az >= 0 ? "+" : ""}${az.toFixed(0)}° · EL ${el >= 0 ? "+" : ""}${el.toFixed(0)}° · ${dist.toFixed(1)}m` : `GUARD: ${hr.err}`, color: ok ? PAL.info : PAL.fault },
     !ok
   );
@@ -249,7 +249,7 @@ export function drawHrtfDomeStage(ctx, w, h, state = {}) {
     ctx.lineWidth = 1;
   }
 
-  // Dolby 7.1.4 speaker array markers around the dome
+  // 7.1.4 speaker array markers around the dome
   const activeAz = ((az + yaw + 540) % 360) - 180;
   for (const sp of SPEAKERS_714) {
     const spAng = deg2rad(sp.az - 90);
