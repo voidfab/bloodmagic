@@ -58,6 +58,10 @@ pub struct Receiver {
     /// What `pass` was made for, and the bin it is around.
     made: (f64, f64, f64)
     bin: i64 = 0
+    /// The mode of the last block. None before the first one.
+    spoke: Option<Mode> = .None
+    /// What the setting before gives for this block, while the dial or the mode changes.
+    leaving: Vec<f64> = []
     re: Vec<f64>
     im: Vec<f64>
     turn: f64 = 0.0
@@ -128,41 +132,83 @@ pub fn Receiver.set_mode(mut r: Receiver, m: Mode) {
 pub fn Receiver.set_wide(mut r: Receiver, wide: f64) { let (a, b) = r.mode.limits(); r.wide = std.f64.clamp(wide, a, b) }
 
 /// Set the filter for the dial. Bins are coarser than the dial, so the filter takes up the difference.
-priv fn Receiver.follow(mut r: Receiver) {
+/// Returns the filter that was there before, if it is another one now.
+priv fn Receiver.follow(mut r: Receiver) -> Option<bm_sdr_iq.Passband> {
     let step = r.rate / r.input.size().to_f64()
     let bin = (r.dial / step).round()
     let off = r.dial - bin * step
     r.bin = bin.to_i64()
     let (a, b) = r.mode.edges(r.wide)
     let want = (a + off, b + off, off)
-    if want.0 == r.made.0 && want.1 == r.made.1 { return }
+    if want.0 == r.made.0 && want.1 == r.made.1 { return .None }
     let edge = if r.mode == .Morse { 90.0f64 } else { 260.0 }
-    r.pass = bm_sdr_iq.Passband.new(r.re.len() * 2u64, r.inner(), want.0, want.1, edge)
+    let old = std.mem.replace(mut r.pass, bm_sdr_iq.Passband.new(r.re.len() * 2u64, r.inner(), want.0, want.1, edge))
     r.made = want
+    .Some(move old)
 }
+
+/// What the levels of the sound are at, so that a block can be heard twice.
+@derive(Copy)
+priv struct Levels { carrier: f64, was: (f64, f64), hold: f64, gain: f64, low1: f64, low2: f64, loud: f64, mean: f64, brief: f64, dull: f64, turn: f64, mode: Mode }
+priv fn Receiver.levels(r: Receiver) -> Levels { Levels { carrier: r.carrier, was: r.was, hold: r.hold, gain: r.gain, low1: r.low1, low2: r.low2, loud: r.loud, mean: r.mean, brief: r.brief, dull: r.dull, turn: r.turn, mode: r.mode } }
+priv fn Receiver.restore(mut r: Receiver, l: Levels) {
+    r.carrier = l.carrier; r.was = l.was; r.hold = l.hold; r.gain = l.gain; r.low1 = l.low1; r.low2 = l.low2
+    r.loud = l.loud; r.mean = l.mean; r.brief = l.brief; r.dull = l.dull; r.turn = l.turn; r.mode = l.mode
+}
+
+/// Hear this block as the setting before would have: the sound goes from there to the new one within the
+/// block, so that neither a turn of the dial nor another mode clicks.
+priv fn Receiver.leave(mut r: Receiver, pass: bm_sdr_iq.Passband, bin: i64, off: f64, mode: Mode, k: Steps) {
+    let all = r.levels()
+    r.mode = mode
+    let _ = r.narrow.take(r.input, bin, pass, mut r.re, mut r.im)
+    let inner = r.inner()
+    let shift = (if mode == .Morse { PITCH } else { 0.0 }) - off
+    r.leaving.clear()
+    for i in 0u64..r.re.len() {
+        let (s, c) = std.f64.sin_cos(std.f64.TAU * std.f64.fract(r.turn + shift * i.to_f64() / inner))
+        let (x, y) = (r.re[i] * c - r.im[i] * s, r.re[i] * s + r.im[i] * c)
+        let out = r.detect(x, y, (x * x + y * y).sqrt(), inner, k.settle, k.attack, k.decay)
+        r.leaving.push(r.even(out, k.dull, k.rise, k.fall, k.slow))
+    }
+    r.restore(all)
+}
+
+/// Shares by which the levels move with each sample.
+@derive(Copy)
+priv struct Steps { settle: f64, attack: f64, decay: f64, dull: f64, rise: f64, slow: f64, fall: f64 }
 
 /// Take in a block and return what is heard, at 48 kHz. Empty if the block has the wrong length.
 pub fn Receiver.hear(mut r: Receiver, re: [f64], im: [f64]) -> [f32] {
     r.sound.clear()
     r.strength.clear()
     if !r.input.receive(re, im) { return r.sound.view_of() }
-    r.follow()
-    let _ = r.narrow.take(r.input, r.bin, r.pass, mut r.re, mut r.im)
+    let (bin, off) = (r.bin, r.made.2)
+    let old = r.follow()
     let inner = r.inner()
     let sum = 0.0f64
+    let settle = 1.0 - std.f64.exp(-30.0 / inner)
+    let attack = 1.0 - std.f64.exp(-1.0 / (0.003 * inner))
+    let decay = 1.0 - std.f64.exp(-1.0 / ((if r.mode == .Am { 1.2 } else { 0.7 }) * inner))
+    let dull = 1.0 - std.f64.exp(-std.f64.TAU * 1500.0 / inner)
+    let rise = 1.0 - std.f64.exp(-1.0 / (0.1 * inner))
+    let slow = 1.0 - std.f64.exp(-1.0 / (0.5 * inner))
+    let fall = 1.0 - std.f64.exp(-1.0 / (1.5 * inner))
+    // Another bin with the same filter is another place too.
+    let turned = r.spoke is .Some(_) && (old is .Some(_) || r.bin != bin || r.spoke != .Some(r.mode))
+    if turned {
+        let k = Steps { settle, attack, decay: 1.0 - std.f64.exp(-1.0 / ((if r.spoke == .Some(.Am) { 1.2 } else { 0.7 }) * inner)), dull, rise, slow, fall }
+        let mode = r.spoke ?? r.mode
+        if old is .Some(p) { r.leave(p, bin, off, mode, k) } else { let p = r.pass.clone(); r.leave(p, bin, off, mode, k) }
+    }
+    r.spoke = .Some(r.mode)
+    let _ = r.narrow.take(r.input, r.bin, r.pass, mut r.re, mut r.im)
     // The dial's place inside its bin becomes zero, or the pitch of a Morse tone.
     let shift = (if r.mode == .Morse { PITCH } else { 0.0 }) - r.made.2
     let (ds, dc) = std.f64.sin_cos(std.f64.TAU * shift / inner)
     let (s, c) = std.f64.sin_cos(std.f64.TAU * r.turn)
     r.turn = std.f64.fract(r.turn + shift * r.re.len().to_f64() / inner)
-    let settle = 1.0 - std.f64.exp(-30.0 / inner)
-    let attack = 1.0 - std.f64.exp(-1.0 / (0.003 * inner))
-    let decay = 1.0 - std.f64.exp(-1.0 / ((if r.mode == .Am { 1.2 } else { 0.7 }) * inner))
-    let dull = 1.0 - std.f64.exp(-std.f64.TAU * 1500.0 / inner)
     if r.fresh > 0u32 { r.settle(inner, shift, settle, attack, decay, dull) }
-    let rise = 1.0 - std.f64.exp(-1.0 / (0.1 * inner))
-    let slow = 1.0 - std.f64.exp(-1.0 / (0.5 * inner))
-    let fall = 1.0 - std.f64.exp(-1.0 / (1.5 * inner))
     for i in 0u64..r.re.len() {
         let x = r.re[i] * c - r.im[i] * s
         let y = r.re[i] * s + r.im[i] * c
@@ -176,9 +222,14 @@ pub fn Receiver.hear(mut r: Receiver, re: [f64], im: [f64]) -> [f32] {
         r.steps += 1u32
         if r.steps == 128u32 { r.strength.push(r.step / 128.0); r.step = 0.0; r.steps = 0u32 }
         let out = r.detect(x, y, size, inner, settle, attack, decay)
-        let up = r.even(out, dull, rise, fall, slow) * r.volume
-        if r.fresh > 0u32 { up *= i.to_f64() / r.re.len().to_f64() }
-        r.play(up, inner)
+        let up = r.even(out, dull, rise, fall, slow)
+        if turned || r.fresh > 0u32 {
+            let u = (i.to_f64() + 0.5) / r.re.len().to_f64()
+            // Two places have nothing in common, so their powers add up. The same one has its sizes add up.
+            let (a, b) = if r.fresh > 0u32 { std.f64.sin_cos(0.25 * std.f64.TAU * u) } else { (u, 1.0 - u) }
+            up = up * a + (if turned { r.leaving[i] * b } else { 0.0 })
+        }
+        r.play(up * r.volume, inner)
     }
     r.fresh = r.fresh.saturating_sub(1u32)
     r.lost = if r.mode == .Am && r.carrier < 0.2 * r.hold { 4.0 } else { std.f64.max(0.0, r.lost - r.re.len().to_f64() / inner) }
