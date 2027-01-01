@@ -98,6 +98,25 @@ Choose landscape (1920 × 1080), portrait (1080 × 1920) or square (1080 × 1080
 
 The studio renders 30 frames per second of silent video. Rendering time depends on the model and hardware. Keep the tab open. In a browser, this option requires a secure context such as HTTPS or localhost and a [WebCodecs H.264 encoder](https://www.w3.org/TR/webcodecs-avc-codec-registration/). The browser encodes the frames. The [Blood MP4 writer](../api/bm_mp4_isobmff.html) checks the track and places its tables before the video data for playback. The desktop window uses FFmpeg with libx264 on your PATH.
 
+## Let an agent work the page
+
+An agent reads every control of the drawing and works it the way a key or a finger does, with the same movement. The flight runs along its path to another pass, the iris opens, and a view turns to its new place.
+
+```js
+const page = document.querySelector("canvas").bloodAgent;
+await page.read();                          // every control, one on a line
+await page.act("choose crossings 15");      // fly to the fifteenth pass
+await page.act("slider offset 600");        // ten minutes after the crossing
+await page.act("choose drawing Iris");
+await page.act("slider opening 38");        // millimetres
+```
+
+The table `readings` gives the numbers for the moment and the part that are chosen. `crossings` lists the 22 passes of the flight, `parts` the parts of a model, and `pin-distance` the distance of two pins over the motion. Rows are counted from one.
+
+To measure, an agent turns on `ruler`, moves the mark with `pin-right` and `pin-down`, and sets a pin with `set-pin`. Both numbers are percentages of the drawing. If no face is under the mark, no pin is set and the act is refused.
+
+A person always goes first. A finger on the drawing stops a turn where it is. While it stays there or a panel is open, an agent can read but not act. **Hold agents** in the strip stops all of them, and Tab reaches it after the last control. Opening and saving files stays with the person.
+
 ## Keyboard reference
 
 | Key | Action |

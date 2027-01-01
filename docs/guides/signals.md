@@ -97,6 +97,26 @@ Other stations show a **Signal matrix**. Within each channel, read left to right
 
 The clock combines the timestamps from every channel. At an exact endpoint **Missing** means a row has no value and **No record** means that channel has no row. Either leaves the change blank with a dash. Zero is a reading. **Breaks** counts interruptions between finite measurements. The comparison never fills gaps.
 
+## Let an agent work the page
+
+An agent reads every control of the console and works it the way a key or a finger does, with the same movement.
+
+```js
+const page = document.querySelector("canvas").bloodAgent;
+await page.read();                          // every control, one on a line
+await page.act("select beam 5");            // the radar arm turns to the next beam
+await page.act("choose page Channels");
+await page.act("slider time 1701839700");   // seconds since 1970
+```
+
+The charts `radar`, `ray` and `channel-1` onwards, and the table `interval`, give their readings as rows. A
+reading that is absent says `Missing`, a gate without an echo says `No return`, and breaks in a trace are listed.
+Choose a row by its key to go there.
+
+A person always goes first. While a finger is on the page or a panel is open, an agent can read but not act.
+**Hold agents** in the strip stops all of them, and Tab reaches it after the last control. Opening and saving
+files stays with the person, and an agent has to ask before it replaces a recording that the person opened.
+
 ## Read a public station
 
 Choose **+ Data**, enter an 8–15 digit USGS station number and pick 6 hours, 24 hours or 7 days. **Read USGS** sends one anonymous request to the [USGS continuous measurements service](https://api.waterdata.usgs.gov/docs/ogcapi/). **Refresh** repeats the request with a new time window. No login, polling or API key is required. Service availability and [anonymous rate limits](https://api.waterdata.usgs.gov/docs/ogcapi/keys/) apply.

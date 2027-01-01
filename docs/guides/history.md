@@ -23,6 +23,23 @@ In [Survey History](../web_history_studio/), choose **Play tour** or press **T**
 
 The browser draws the same Blood view as the desktop application. The shared [browser loader](../shared/blood_surface.js) transfers input, presents the pixels and handles file and network requests. It loads only the selected dataset. The local panel starts without any example data.
 
+## Let an agent work the page
+
+An agent reads every control of the study and works it the way a key or a finger does, with the same movement. The front passes over the ground, the building grows from its foot, and a view turns to its new place.
+
+```js
+const page = document.querySelector("canvas").bloodAgent;
+await page.read();                           // every control, one on a line
+await page.act("choose later 2005-06-15");   // the front sets off over the ground
+await page.act("slider yaw 60");             // degrees
+await page.act("choose study Station");
+await page.act("choose equipment CAM-202");
+```
+
+The charts `sample` and `row` and the table `totals` give the readings of a survey, `stages` and `equipment` those of a building. Columns, rows and dates are counted from one. A place without a measurement says `No reading`, and it has no change.
+
+A person always goes first. A finger on the page stops a turn where it is, and while it stays there or a panel is open, an agent can read but not act. **Hold agents** in the strip stops all of them, and Tab reaches it after the last control. Opening and saving files stays with the person, and an agent has to ask before it closes surveys that the person opened.
+
 ## Run the desktop studio
 
 The [History studio](../api/bm_history_studio.html) owns the file selection, menus and exports. [History view](../api/bm_history_view.html) supplies the workbenches, so a standalone application can put them in a different layout. Run these commands at the repository root.
