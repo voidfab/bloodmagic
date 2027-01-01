@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-496 libraries for UI, graphics, audio, maps and science.
+497 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -216,7 +216,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 408 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 496 libraries and 32 tools.
+The other 409 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 497 libraries and 32 tools.
 <!-- packages:end -->
 
 ## Native examples
@@ -231,7 +231,7 @@ The other 408 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 496
 | --- | --- |
 | **Start here** | [`form_studio`](examples/form_studio/) · [`chart_studio`](examples/chart_studio/) · [`nodegraph_studio`](examples/nodegraph_studio/) · [`blood_workbench`](examples/blood_workbench/) · [`prism_canvas`](examples/prism_canvas/) · [`field_studies`](examples/field_studies/) |
 | **Interface** | [`chrome_workbench`](examples/chrome_workbench/) · [`code_canvas`](examples/code_canvas/) · [`datagrid_studio`](examples/datagrid_studio/) · [`dock_studio`](examples/dock_studio/) · [`overlay_studio`](examples/overlay_studio/) · [`timeline_studio`](examples/timeline_studio/) · [`devtools_studio`](examples/devtools_studio/) · [`effects_studio`](examples/effects_studio/) · [`signature_showcase`](examples/signature_showcase/) · [`vector_studio`](examples/vector_studio/) · [`portable_type_demo`](examples/portable_type_demo/) · [`text_specimen`](examples/text_specimen/) · [`gpui_agent_studio`](examples/gpui_agent_studio/) |
-| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`schematic_desk`](examples/schematic_desk/) · [`strata_print`](examples/strata_print/) · [`spatial_plates`](examples/spatial_plates/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
+| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`schematic_desk`](examples/schematic_desk/) · [`plan_trace`](examples/plan_trace/) · [`portico`](examples/portico/) · [`portico_study`](examples/portico_study/) · [`strata_print`](examples/strata_print/) · [`spatial_plates`](examples/spatial_plates/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
 | **Graphics and film** | [`motion_workshop`](examples/motion_workshop/) · [`phase_pair`](examples/phase_pair/) · [`desk_motion`](examples/desk_motion/) · [`sacred_geometry`](examples/sacred_geometry/) · [`daybreak`](examples/daybreak/) · [`contour_relay`](examples/contour_relay/) · [`threshold`](examples/threshold/) · [`prism_studio`](examples/prism_studio/) · [`avatar_studio`](examples/avatar_studio/) · [`hyperfluid_console`](examples/hyperfluid_console/) · [`aetherium_os`](examples/aetherium_os/) · [`photonic_fluid_os`](examples/photonic_fluid_os/) · [`nexus_desktop`](examples/nexus_desktop/) · [`magic_page`](examples/magic_page/) · [`cinema_reel`](examples/cinema_reel/) · [`type_foundry`](examples/type_foundry/) · [`tactile_deck`](examples/tactile_deck/) · [`vfx_stage`](examples/vfx_stage/) · [`shadow_lab`](examples/shadow_lab/) · [`lidar_scan`](examples/lidar_scan/) · [`night_receiver`](examples/night_receiver/) · [`patch_bay`](examples/patch_bay/) · [`kinetic_board`](examples/kinetic_board/) |
 | **Meridian Archive episodes** | [`signal09`](examples/signal09/) · [`orbital12`](examples/orbital12/) · [`frequency04`](examples/frequency04/) · [`stairwell087`](examples/stairwell087/) · [`mainframe079`](examples/mainframe079/) · [`siteecho`](examples/siteecho/) · [`meridian_vault`](examples/meridian_vault/) · [`blindspot`](examples/blindspot/) · [`microfiche1974`](examples/microfiche1974/) · [`specimen119`](examples/specimen119/) · [`glass_garden`](examples/glass_garden/) · [`invisible_wing`](examples/invisible_wing/) · [`exchange093`](examples/exchange093/) · [`platform04b`](examples/platform04b/) |
 | **Terminal** | [`term_gfx_bench`](examples/term_gfx_bench/) · [`glyphfit_bench`](examples/glyphfit_bench/) · [`glyphfit_studio`](examples/glyphfit_studio/) |
