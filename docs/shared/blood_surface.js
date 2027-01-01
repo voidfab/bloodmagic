@@ -1262,8 +1262,13 @@ async function run() {
       }
     }
     stage?.frame();
+    agents?.turn();
     requestAnimationFrame(paint);
   }
+  // Optional: agents read and work the controls of the page. See blood_agent.js.
+  const agents = api.agent && (await import("./blood_agent.js")).openAgent({
+    api, id, canvas, reduced: () => reduceFromLink || reduced.matches, after: actions
+  });
   paint(performance.now());
   if (deferred.size) addEventListener("pageshow", () => syncFiles());
   if (api.read_spec) addEventListener("pageshow", () => syncRead());
@@ -1283,7 +1288,7 @@ async function run() {
       device.close();
       if (pcm) api.blood_free(pcm, framesPerBlock * 8);
     }
-    if (!e.persisted) { stage?.close(); api.stop(id); api.blood_free(buffer, length); }
+    if (!e.persisted) { agents?.close(); stage?.close(); api.stop(id); api.blood_free(buffer, length); }
   });
 }
 

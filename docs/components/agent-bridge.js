@@ -33,6 +33,10 @@ export const CONTROL_KINDS = Object.freeze([
   "nav",
   "scrubber",
   "camera",
+  "table",
+  "chart",
+  "menu",
+  "dialog",
 ]);
 
 const PROTOCOL_KIND_MAP = Object.freeze({
@@ -763,6 +767,50 @@ export function createAgentBridge(options = {}) {
     return { route, pathname, search, hash, title, active_page: activePage, viewport };
   }
 
+  // A canvas page made in Blood tells its own controls and does its own acts
+  // (docs/shared/blood_agent.js). Nothing on it is guessed from the HTML.
+  function pageAgent() {
+    if (typeof doc?.querySelectorAll !== "function") return null;
+    for (const el of doc.querySelectorAll("canvas") ?? []) if (el.bloodAgent) return el;
+    return null;
+  }
+
+  function toldControls(canvas) {
+    const r = readBounds(canvas);
+    const kx = r.w / (canvas.width || 1), ky = r.h / (canvas.height || 1);
+    return (canvas.bloodAgent.now?.controls() ?? []).map((c) => ({
+      min: null, max: null, step: null, options: null, active_tab: null,
+      ...c,
+      kind: KIND_ALIASES[c.kind] || c.kind,
+      protocol_kind: c.kind,
+      tag: "canvas",
+      role: "",
+      disabled: !c.enabled,
+      focused: focusedId === c.id,
+      shadow: false,
+      bounds: c.bounds
+        ? { x: r.x + c.bounds.x * kx, y: r.y + c.bounds.y * ky, w: c.bounds.w * kx, h: c.bounds.h * ky }
+        : { x: 0, y: 0, w: 0, h: 0 },
+    }));
+  }
+
+  // The act as a line for Blood, or null if there is none for it. A bare key, a drag or a
+  // place on the canvas would go round the question whether an act can be undone.
+  function actLine(action, raw, c) {
+    const quote = (v) => `"${String(v).replace(/[\\"]/g, "\\$&")}"`;
+    const on = raw.value ?? raw.on;
+    if (action === "click") return `click ${c.id}`;
+    if (action === "toggle") return typeof on === "boolean" ? `toggle ${c.id} ${on ? "on" : "off"}` : `click ${c.id}`;
+    if (action === "set_value") return `slider ${c.id} ${raw.value ?? raw.time_s}`;
+    if (action === "step") return `slider ${c.id} ${Number(c.value) + Number(raw.delta ?? raw.steps ?? 1) * (c.step || 1)}`;
+    if (action === "select_option" || action === "select_tab") {
+      const name = raw.label ?? raw.value ?? raw.tab;
+      return raw.index !== undefined ? `select ${c.id} ${raw.index}` : name === undefined ? null : `choose ${c.id} ${quote(name)}`;
+    }
+    if (action === "type_text") return `text ${c.id} ${raw.text ?? raw.value ?? ""}`;
+    return null;
+  }
+
   function walkControls(root = doc) {
     const results = [];
     const byId = new Map();
@@ -771,6 +819,7 @@ export function createAgentBridge(options = {}) {
 
     const visited = new Set();
     const usedIds = new Set();
+    const told = pageAgent();
     let indexCounter = 0;
 
     function visit(node, inShadow, ancestorHidden) {
@@ -782,6 +831,17 @@ export function createAgentBridge(options = {}) {
       if (isElement) {
         if (getAttr(node, "data-bm-agent-internal") === "true") return;
         nodeHidden = readHidden(node, ancestorHidden, win);
+        if (node.bloodAgent) {
+          for (const descriptor of toldControls(node)) {
+            if (results.length >= LIMITS.MAX_CONTROLS) break;
+            usedIds.add(descriptor.id);
+            results.push(descriptor);
+            byId.set(descriptor.id, { el: node, descriptor, told: true });
+          }
+          return;
+        }
+        // The buttons for screen readers stand for the same controls, and press as a person.
+        if (told && hasAttr(node, "data-key")) return;
         if (isDiscoverable(node)) {
           const kind = classifyElement(node);
           if (kind) {
@@ -1158,6 +1218,8 @@ export function createAgentBridge(options = {}) {
           return finishOutcome("key", key, false, "invalid_key", null);
         }
       }
+      // On a page that does its own acts, a key would press as a person.
+      if (pageAgent()) return finishOutcome("key", String(targetRef || key), false, "unsupported", null);
       let targetEl = doc?.activeElement || doc || win;
       if (targetRef) {
         const resolved = resolveTarget(targetRef);
@@ -1247,6 +1309,13 @@ export function createAgentBridge(options = {}) {
       return finishOutcome(action, targetRef, false, "control_not_found", null);
     }
     const { el, descriptor } = resolved;
+    if (resolved.told) {
+      const line = actLine(action, rawAction, descriptor);
+      if (line === null) return finishOutcome(action, descriptor.id, false, "unsupported", null);
+      const said = el.bloodAgent.now.act(line);
+      if (said.accepted) focusedId = descriptor.id;
+      return finishOutcome(action, descriptor.id, said.accepted, said.error_code, null, { page: said });
+    }
     if (descriptor.disabled) {
       return finishOutcome(action, descriptor.id, false, "control_disabled", null);
     }
@@ -1586,7 +1655,7 @@ export function createAgentBridge(options = {}) {
     let restored = 0;
     for (const c of baseSnap.controls) {
       const resolved = resolveTarget(c.id);
-      if (!resolved || resolved.descriptor.disabled) continue;
+      if (!resolved || resolved.told || resolved.descriptor.disabled) continue;
       const { el, descriptor } = resolved;
       if (c.kind === "slider" || c.kind === "scrubber") {
         if (typeof c.value === "number" && Number.isFinite(c.value)) {
@@ -1874,6 +1943,19 @@ export function createAgentBridge(options = {}) {
         case "agent.dispatch":
           result = dispatch(params);
           break;
+        // A page made in Blood: read it as text, act by a line, and wait for the outcome once.
+        case "agent.read":
+        case "agent.rows":
+        case "agent.act":
+        case "agent.wait": {
+          const page = pageAgent()?.bloodAgent;
+          if (!page) throw new Error("This page has no controls that tell of themselves");
+          if (request.method === "agent.read") result = { text: await page.read(params) };
+          else if (request.method === "agent.rows") result = { text: await page.rows(String(params.target ?? ""), Number(params.from) || 0) };
+          else if (request.method === "agent.wait") result = await page.wait(Number(params.seq) || 0, params.timeout_ms);
+          else result = await page.act(String(params.line ?? ""));
+          break;
+        }
         case "agent.run_macro": {
           const steps = params.steps ?? params.actions;
           if (!Array.isArray(steps)) {
