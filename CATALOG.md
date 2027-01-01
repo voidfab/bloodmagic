@@ -1,6 +1,6 @@
 # Package catalog
 
-502 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+505 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -288,7 +288,7 @@
 
 ## Interface
 
-110 packages in `libs/ui`: components, editors, charts and complete workspaces.
+112 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -298,6 +298,7 @@
 | [`bm_chrome`](libs/ui/bm_chrome/) | Experimental | Window chrome, tab strips and status bars |
 | [`bm_surface`](libs/ui/bm_surface/) | Core | Industrial controls, hit testing and the browser interface for portable surfaces |
 | [`bm_surface_window`](libs/ui/bm_surface_window/) | Experimental | Native input and frame presentation for Blood surfaces |
+| [`bm_surface_profile`](libs/ui/bm_surface_profile/) | Experimental | Replay input, time rendering and compare frame checksums on Blood surfaces |
 | [`bm_forms`](libs/ui/bm_forms/) | Experimental | Text inputs, scrubbers, comboboxes and color picker |
 | [`bm_overlay`](libs/ui/bm_overlay/) | Experimental | Menus, popovers, dialogs, drawers and tooltips |
 | [`bm_toast_sheet`](libs/ui/bm_toast_sheet/) | Experimental | Stacked toasts and snapping sheets |
@@ -393,6 +394,7 @@
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
 | [`bm_light_table`](libs/ui/bm_light_table/) | Experimental | Browse drawing sets and inspect aligned images with a magnifier |
 | [`bm_trace_desk`](libs/ui/bm_trace_desk/) | Experimental | Calibrate scans, review assisted tracing and lift accepted marks into a building |
+| [`bm_photo_desk`](libs/ui/bm_photo_desk/) | Experimental | Compare measured elevations with photographs, inspect control errors and revisit a feature |
 | [`bm_blueprint_desk`](libs/ui/bm_blueprint_desk/) | Experimental | Edit measured floor plans, orbit an assembly and walk between saved views |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
@@ -603,7 +605,7 @@
 
 ## Maps
 
-36 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+37 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -628,6 +630,7 @@
 | [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read PDF, DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
+| [`bm_survey_photos`](libs/maps/bm_survey_photos/) | Experimental | Register photographs to a drawing, check cameras and track coverage by feature |
 | [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Core | Station series, LiDAR and radar geometry |
 | [`bm_field_data`](libs/maps/bm_field_data/) | App | Radar volumes and station observations |

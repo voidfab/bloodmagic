@@ -4,6 +4,8 @@
 
 Use [assisted tracing](./plan-tracing.md) on a PDF or scan. Try [St. Croix](../web_blueprint_studio/desk.html?view=trace) or [Independence Hall](../web_blueprint_studio/desk.html?view=hall) to check wall proposals against the original drawings before lifting the accepted marks.
 
+Use [Fieldbook](./fieldbook.md) to find a feature in an elevation and its photographs. [Compare the entrance](../web_blueprint_studio/fieldbook.html?feature=door) with the Library of Congress images of Independence Hall.
+
 ## Try Blueprint Desk
 
 [Open the Blood editor](../web_blueprint_studio/desk.html) · [St. Croix Island Light](../web_blueprint_studio/desk.html?view=st-croix) · [Measure two elevations](../web_blueprint_studio/desk.html?view=checkpoints) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Building section](../web_blueprint_studio/desk.html?view=section) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
