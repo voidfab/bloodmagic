@@ -9,3 +9,11 @@ Register images, preserve their camera geometry and compare visibility. The libr
 5. Use `Album` to carry a `bm_survey_drawing.Drawing` and images. The `BMD1` file includes a JSON camera index, a compressed drawing and a JPEG, thumbnail and range record for each station. It has a size limit and a trailing CRC for accidental corruption. It carries no display mesh. Use `Archive` only for the separate projected image workflow.
 
 The [recipe](../../../examples/viewpoints/recipe/README.md) shows the distinction between a solved rig, an estimated registration and a drawing made from that evidence.
+
+## More camera models
+
+`Tracks.read(cameras, images)` reads the [COLMAP binary model](https://colmap.github.io/format.html). Retain the original `images.bin` for `tracks.observations(images, index)`. The index is zero-based and selects a view in `tracks.rig.views`. Match returned point IDs to `Cloud.binary(points)` by ID. Never use sparse image IDs as array offsets. Names stay opaque labels.
+
+Text and binary readers accept pinhole, simple pinhole, simple radial, radial, OpenCV and their supported fisheye counterparts. A fisheye lens uses the angular polynomial over the front hemisphere and may have four coefficients. Pixel centres start at (0.5, 0.5). Resize the lens when resizing a source image. Cropping also changes its principal point.
+
+Wrap a frame in `Sensor` to cast rays or to resample the original photograph. Set `panorama` only for a full 2:1 equirectangular source. Its horizontal seam is behind the camera. `rectify` rotates or reframes about the original eye. `sample` can place a regular pixel grid on a wall via `ImagePlane`. It cannot remove occlusions or correct the depth of furniture in front of the wall. Several crops of a panorama share one eye, so they provide no stereo baseline.

@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+namespace bm_multiview
+
+/// A central camera or a complete 360 by 180 panorama. A panorama has
+/// one eye, even when many rectilinear views are extracted from it.
+/// Its centre looks forward. X wraps at the meridian behind the eye.
+@derive(Copy)
+pub struct Sensor {
+    pub frame:Frame
+    pub panorama:bool=false
+}
+
+pub fn Sensor.valid(s:Sensor) -> bool {
+    let f=s.frame
+    f.lens.valid() && f.pose() is .Some(_) &&
+        (!s.panorama || (f.lens.linear() && f.lens.k.width==2*f.lens.k.height))
+}
+
+pub fn Sensor.project(s:Sensor,p:bm_spatial_pose.Vec3) -> Option<bm_spatial_pose.Pixel> {
+    if !s.panorama {return s.frame.project(p)}
+    let q=s.frame.local(p)
+    if !q.is_finite() || q.length_sq()<1e-24 {return .None}
+    let width=s.frame.lens.k.width.to_f64()
+    let r=std.f64.sqrt(q.x*q.x+q.z*q.z)
+    let az=if r<1e-14 {0.0} else {std.f64.atan2(q.x,q.z)}
+    let el=std.f64.atan2(q.y,r)
+    let x=width*(0.5+az/(2.0*std.f64.PI))
+    .Some(pixel(if x>=width {0.0} else {x},width*(0.25+el/(2.0*std.f64.PI))))
+}
+
+pub fn Sensor.ray(s:Sensor,p:bm_spatial_pose.Pixel) -> Option<bm_spatial_pose.Ray> {
+    let f=s.frame
+    if !s.panorama {return f.ray(p)}
+    if !p.is_finite() || p.y<0.0 || p.y>f.lens.k.height.to_f64() {return .None}
+    let u=2.0*std.f64.PI*(p.x/f.lens.k.width.to_f64()-0.5)
+    let v=std.f64.PI*(p.y/f.lens.k.height.to_f64()-0.5)
+    let q=f.forward.scale(std.f64.cos(u)).add(f.right.scale(std.f64.sin(u))).scale(std.f64.cos(v))
+    let .Ok(r)=bm_spatial_pose.Ray.new(f.eye,q.add(f.down.scale(std.f64.sin(v)))) else {return .None}
+    .Some(r)
+}
+
+/// A plane sampled on a regular grid. For a rectified view, origin is
+/// the top left image boundary at depth one. For a wall orthophoto, use
+/// the measured corner and per-pixel vectors in world coordinates.
+@derive(Copy)
+pub struct ImagePlane {
+    pub origin:bm_spatial_pose.Vec3
+    pub dx:bm_spatial_pose.Vec3
+    pub dy:bm_spatial_pose.Vec3
+    pub w:u64
+    pub h:u64
+}
+
+pub fn ImagePlane.view(f:Frame) -> Option<ImagePlane> {
+    let k=f.lens.k
+    if !f.lens.valid() || !f.lens.linear() || f.pose() is .None {return .None}
+    let dx=f.right.scale(1.0/k.fx)
+    let dy=f.down.scale(1.0/k.fy)
+    .Some(ImagePlane {origin:f.eye.add(f.forward).sub(dx.scale(k.cx)).sub(dy.scale(k.cy)),
+        dx,dy,w:k.width,h:k.height})
+}
+
+pub fn ImagePlane.at(p:ImagePlane,x:f64,y:f64) -> bm_spatial_pose.Vec3 {
+    p.origin.add(p.dx.scale(x)).add(p.dy.scale(y))
+}
+
+@inline(always)
+fn sample_rgba(src:[u8],w:u64,h:u64,at:bm_spatial_pose.Pixel,wrap:bool,mut dst:[u8],i:u64) {
+    let x=at.x-0.5
+    let y=at.y-0.5
+    if !wrap && (x< -0.5 || x>=w.to_f64()-0.5) {return}
+    if y< -0.5 || y>h.to_f64()-0.5 {return}
+    if wrap && x<0.0 {x+=w.to_f64()}
+    x=std.f64.max(0.0,x)
+    y=std.f64.clamp(y,0.0,h.to_f64()-1.0)
+    let u=x.to_u64()
+    let v=y.to_u64()
+    if u>=w || v>=h {return}
+    let a=u+v*w
+    let b=if u+1<w {a+1} else if wrap {v*w} else {a}
+    let step=if v+1<h {w} else {0u64}
+    let sx=x-u.to_f64()
+    let sy=y-v.to_f64()
+    for k in 0u64..4 {
+        let l=src[4*a+k].to_f64()
+        let r=src[4*b+k].to_f64()
+        let f=src[4*(a+step)+k].to_f64()
+        let g=src[4*(b+step)+k].to_f64()
+        dst[i+k]=((l+(r-l)*sx)*(1.0-sy)+(f+(g-f)*sx)*sy+0.5).to_u8()
+    }
+}
+
+/// Resample the original photograph with a single bilinear lookup.
+/// Missing pixels are transparent. Points away from the specified
+/// plane or behind an occluder require separate evidence.
+pub fn Sensor.sample(s:Sensor,src:image.Image,p:ImagePlane) -> image.Image fails {Issue} {
+    let k=s.frame.lens.k
+    if !s.valid() || p.w==0 || p.h==0 || p.w>16384 || p.h>16384 || p.w*p.h>16777216 {fail .Limit}
+    if src.w.to_u64()!=k.width || src.h.to_u64()!=k.height || src.pixels.len()!=4*k.width*k.height {fail .Image}
+    if !p.origin.is_finite() || !p.dx.is_finite() || !p.dy.is_finite() || !(p.dx.cross(p.dy).length_sq()>0.0) {fail .Query}
+    let out=image.Image {w:p.w.to_u32(),h:p.h.to_u32(),pixels:Vec.filled(4*p.w*p.h,0u8)}
+    for y in 0u64..p.h {
+        let start=p.origin.add(p.dy.scale(y.to_f64()+0.5))
+        for x in 0u64..p.w {
+            let .Some(uv)=s.project(start.add(p.dx.scale(x.to_f64()+0.5))) else {continue}
+            sample_rgba(src.pixels,k.width,k.height,uv,s.panorama,mut out.pixels,4*(y*p.w+x))
+        }
+    }
+    move out
+}
+
+/// Extract a straight view without translating the optical centre.
+pub fn Sensor.rectify(s:Sensor,src:image.Image,target:Frame) -> image.Image fails {Issue} {
+    if s.frame.eye.sub(target.eye).length()>1e-9 {fail .Query}
+    let .Some(plane)=ImagePlane.view(target) else {fail .Intrinsics}
+    s.sample(src,plane)?
+}
