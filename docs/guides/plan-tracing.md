@@ -1,5 +1,41 @@
 # From paper scans to an editable building
 
+[Trace St. Croix](../web_blueprint_studio/desk.html?view=trace) · [Play the tour](../web_blueprint_studio/desk.html?view=trace&tour=1) · [Trace Independence Hall](../web_blueprint_studio/desk.html?view=hall)
+
+## Try it with your own plans
+
+1. Open [Blueprint Desk](../web_blueprint_studio/desk.html). Drop a scan or PDF, choose the page and import it as a reference. Add other storeys as separate levels. Start **Assisted trace** in the File menu or press **6**. Each candidate begins as pending.
+2. In **Paper** press **K** and pick the ends of a scale bar. Enter the real length in metres. Use a long known distance, then check another dimension on the same page. Crop with **C**. Keep the scale bar in the original file even if it falls outside the crop.
+3. Use **Search** to set the ink threshold and minimum stroke length. Try **From scale** after calibration. Use light ink for white lines on dark paper. Filter patterns to suppress repeated hatching. A replacement search affects only the current page. Confirm before replacing decisions. Press **Z** to undo.
+4. In **Review** choose walls, gaps, door swings, arcs or fine detail. Click a mark and press **I** to zoom in. Compare the endpoints, width and curve to the ink. Drag the square handles. Use **[** and **]** to change wall width. A revision keeps the original observation and returns the mark to pending. Press **A** to accept or **X** to reject. Use **Z** and **Y** for undo and redo.
+5. To add a missing line, select its kind and press **N**. Pick two ends, then a point on the curve for an arc or swing. To copy a similar feature, select it, press **R** and pick the approximate centre of the next one. Repeated marks need a distinctive neighbourhood. Check every copy against the underlying scan.
+6. In **Missed ink** compare accepted marks alone with all proposals. Click an uncovered region to start a detail. Text, stairs, furniture and dimensions often account for a large share of orange pixels. A smaller percentage alone does not establish a better drawing.
+7. In **Align**, choose the moving floor and a reference. Pick the same corner first on the moving sheet and then on the fixed one. Spread at least four ties around the plan. Use **Add check** for at least two separate landmarks. With a mark selected, drag either endpoint, press **V** to change its role or Delete to remove the pair. White rings show predicted positions. Zoom each panel independently.
+8. Compare **Similarity** and **Affine** on the withheld marks. Similarity uses a uniform scale, rotation and translation. Affine can correct shear and uneven stretch. Affine lift resamples the moving image and requires an empty destination sheet. Check the largest error as well as RMS. To estimate the discrepancy in metres divide fixed-sheet pixels by fixed-sheet pixels per metre. Cross-floor differences can be real.
+9. Use **Stack** to orbit the proposed building. Click a level to change floors. Select a wall face or line to return to the supporting mark. Toggle **Scan** to check the paper plane or press **E** to change the display gap. Floor heights come from the project. A proposal stack can contain unverified features. Unscaled levels without a calibrated reference cannot contribute geometry.
+10. Save a **review.trace.json** to retain the images, scale, registration, proposals and decisions. **Lift to 3D** adds only accepted observations to a copy of the source drawing. Save the resulting **drawing.blueprint.json** for normal editing. Use **6** to return to the review in the same session. Keep the review file to revisit evidence after closing the application. The edit history lasts for the session.
+
+Press **T** to play, Space to pause and the arrows to step. Click the picture or press Enter to take over. Escape restores your previous view. The alignment step appears when the current sheet has a valid paired fit. The tour never votes on a proposal.
+
+## Reproduce a review
+
+The [paper recipes](https://github.com/voidfab/bloodmagic/tree/main/examples/plan_trace/recipes) use seven Library of Congress drawings and no completed geometry. The first exercise covers five St. Croix levels. The second uses the much denser plans of Independence Hall. Heights in both examples are estimates. Some fine lines, railings, symbols and parallel outlines will be misclassified. Inspect them before lifting.
+
+```sh
+blood run blueprint_desk.main -- --query '?view=trace'
+blood run blueprint_desk.main -- --query '?view=hall&tour=1'
+blood run blueprint_desk.main -- --open docs/web_blueprint_studio/samples/pump-annex.pdf --edge 2048 --key 6
+blood run plan_trace.main -- --audit docs/web_blueprint_studio/samples/independence-hall.trace.json.gz
+```
+
+The audit exercises generation, a temporary lift and reopening without modifying the review. It provides a repeatable integration check. A reviewer still needs to identify which marks represent the building.
+
+## Build a trace in Blood
+
+Use [bm_trace_desk](../api/bm_trace_desk.html) for the complete interaction. For a custom interface, run [bm_plan_trace](../api/bm_plan_trace.html) on a crop, use [bm_plan_editor](../api/bm_plan_editor.html) to keep decisions separate from observations, and create a [bm_plan_exchange](../api/bm_plan_exchange.html) trace book. In a trace book, controls and scale bars use full image coordinates. Candidate shapes use crop-local coordinates. Both have Y increasing down the paper. The exchange applies the building-space Y flip.
+
+### Example with two generated floors
+
 Two scans can describe the same wall with completely different pixel coordinates. Start with the [two-floor example](https://github.com/voidfab/bloodmagic/tree/main/examples/plan_trace). It runs entirely in Blood with the fonts in this checkout.
 
 ```sh
