@@ -92,7 +92,7 @@ Use **Open JSON** to load a version 1 schedule in local metres or WGS 84. Both c
 
 Choose **Play tour** or press **G** to compare the current routes. It links the clocks, holds the first while advancing the second, compares the two arrivals and rejoins the clocks. Space pauses, the arrow keys step and Escape restores both cursors.
 
-Choose a panel with 1 or 2. A opens the route list, T opens runs, arrows move through a list and Enter confirms. Escape closes the list. Use left and right to seek a second, Page Up and Page Down to move a minute, Space to play and L to link the clocks. Linked panels share time and retain their own routes.
+Choose a panel with 1 or 2. A opens the route list, T opens runs, arrows move through a list and Enter confirms. Escape closes the list. Use left and right to seek a second, Page Up and Page Down to move a minute, Space to play and L to link the clocks. Linked panels share time and retain their own routes. Tab reaches every control, and S turns the sound of the controls on and off.
 
 ### Use the Blood components
 
