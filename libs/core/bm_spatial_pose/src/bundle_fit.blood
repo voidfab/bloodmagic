@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_pose
+
+priv fn Bundle.finite_cameras(r:Bundle,p:[f64]) -> bool {
+    for t in r.cameras {if t.read(p) is .None {return false}}
+    true
+}
+priv fn Bundle.valid(r:Bundle,p:[f64]) -> bool {
+    let n=p.len
+    let m=r.marks.len()
+    if n<8 || n>256 || m==0 || m>4096 || n*m>262144 || r.cameras.is_empty() ||
+       r.cameras.len()>n/8 || r.initial.len()!=n || r.sd.len()!=n {return false}
+    for i in 0u64..n {
+        if !(std.f64.is_finite(p[i]) && std.f64.is_finite(r.initial[i]) &&
+             std.f64.is_finite(r.sd[i]) && r.sd[i]>=0.0) {return false}
+    }
+    if !r.finite_cameras(p) || !r.finite_cameras(r.initial) {return false}
+    let controls=0u64
+    for a in r.marks {
+        if a.shot>=r.cameras.len() || !(a.error>0.0 && std.f64.is_finite(a.error)) ||
+           !std.f64.is_finite(a.u) || !std.f64.is_finite(a.v) || a.world(p) is .None {return false}
+        if !a.check {controls+=1}
+    }
+    controls>0
+}
+
+priv fn Bundle.predict(r:Bundle,p:[f64]) -> Vec<Pixel> {
+    let frames:Vec<SurveyFrame>=[]
+    for t in r.cameras {frames.push(bundle_lens(t,p).frame())}
+    let points:Vec<Pixel>=Vec.with_capacity(r.marks.len())
+    for m in r.marks {points.push(frames[m.shot].project_clipped(bundle_point(m,p),0.1))}
+    points
+}
+
+// Huber loss on the Euclidean image error. Do not let a partly obscured base
+// drag a row out of alignment. Priors apply only to calibrated camera terms
+// and explicitly declared dimensions.
+priv fn Bundle.loss(r:Bundle,p:[f64],points:[Pixel]) -> f64 {
+    let score=0.0
+    for i in 0u64..r.marks.len() {
+        let a=r.marks[i]
+        if a.check {continue}
+        let d=points[i].distance(Pixel.new(a.u,a.v))/a.error
+        score+=if d<2.5 {d*d} else {5.0*d-6.25}
+    }
+    for i in 0u64..p.len {
+        if r.sd[i]>0.0 {
+            let d=(p[i]-r.initial[i])/r.sd[i]
+            score+=d*d
+        }
+    }
+    score
+}
+
+// Cholesky solve on a diagonally damped positive normal matrix. Failure
+// simply raises the damping for this iterate.
+priv fn normal_step(mut a:Vec<f64>,mut b:Vec<f64>) -> bool {
+    let n=b.len()
+    for j in 0u64..n {
+        for i in j..n {
+            let v=a[i*n+j]
+            for k in 0u64..j {v-=a[i*n+k]*a[j*n+k]}
+            if i==j {
+                if v<1.0e-18 || !std.f64.is_finite(v) {return false}
+                a[j*n+j]=std.f64.sqrt(v)
+            } else {a[i*n+j]=v/a[j*n+j]}
+        }
+    }
+    for i in 0u64..n {
+        let v=b[i]
+        for j in 0u64..i {v-=a[i*n+j]*b[j]}
+        b[i]=v/a[i*n+i]
+    }
+    for k in 0u64..n {
+        let i=n-1-k
+        let v=b[i]
+        for j in i+1..n {v-=a[j*n+i]*b[j]}
+        b[i]=v/a[i*n+i]
+    }
+    true
+}
+
+/// Fit a calibrated model with Huber-weighted, damped least squares.
+/// Seed must match the full parameter vector. The solver bounds its dense
+/// workspace to 256 parameters, 4096 marks and 262144 partials per axis.
+/// Malformed priors, invalid links and fits with no controls are rejected.
+pub fn Bundle.fit(r:Bundle,seed:[f64],iterations:u64=54) -> Option<BundleFit> {
+    if iterations==0 || iterations>128 || !r.valid(seed) {return .None}
+    let p=std.slice.to_vec(seed)
+    let n=p.len()
+    let v=r.predict(p)
+    let m=v.len()
+    let score=r.loss(p,v)
+    if !std.f64.is_finite(score) {return .None}
+    let damping=0.002f64
+    let steps=0u64
+    for iter in 0u64..iterations {
+        steps=iter+1
+        let du=Vec.filled(m*n,0.0f64)
+        let dv=Vec.filled(m*n,0.0f64)
+        let a=Vec.filled(n*n,0.0f64)
+        let b=Vec.filled(n,0.0f64)
+        for j in 0u64..n {
+            let save=p[j]
+            let delta=1.0e-6*std.f64.max(1.0,std.f64.abs(save))
+            p[j]=save+delta
+            let plus=r.predict(p)
+            p[j]=save
+            for i in 0u64..m {
+                du[i*n+j]=(plus[i].x-v[i].x)/delta
+                dv[i*n+j]=(plus[i].y-v[i].y)/delta
+            }
+            if r.sd[j]>0.0 {
+                a[j*n+j]=1.0/(r.sd[j]*r.sd[j])
+                b[j]=(r.initial[j]-save)*a[j*n+j]
+            }
+        }
+        for i in 0u64..m {
+            let pin=r.marks[i]
+            if pin.check {continue}
+            let err=pin.error
+            let u=pin.u-v[i].x
+            let w=pin.v-v[i].y
+            let weight=1.0/(err*std.f64.max(err,std.f64.sqrt(u*u+w*w)/2.5))
+            for j in 0u64..n {
+                let x=du[i*n+j]*weight
+                let y=dv[i*n+j]*weight
+                if x==0.0 && y==0.0 {continue}
+                b[j]+=u*x+w*y
+                for k in 0u64..j+1 {a[j*n+k]+=x*du[i*n+k]+y*dv[i*n+k]}
+            }
+        }
+        let accepted=false
+        let change=0.0f64
+        for _ in 0u64..10 {
+            let mat=a.clone()
+            let step=b.clone()
+            for j in 0u64..n {mat[j*n+j]+=damping*(a[j*n+j]+1.0e-8)}
+            if !normal_step(mut mat,mut step) {damping*=10.0;continue}
+            let next=p.clone()
+            for j in 0u64..n {next[j]+=step[j]}
+            if !r.finite_cameras(next) {damping*=6.0;continue}
+            let trial=r.predict(next)
+            let cost2=r.loss(next,trial)
+            if std.f64.is_finite(cost2) && cost2<score {
+                change=score-cost2
+                p=move next
+                v=move trial
+                score=cost2
+                damping=std.f64.max(1.0e-10,damping*0.3)
+                accepted=true
+                break
+            }
+            damping*=6.0
+        }
+        if !accepted || change<1.0e-10*(1.0+score) {break}
+    }
+    for q in v {if !q.is_finite() {return .None}}
+    .Some(BundleFit {parameters:move p,predictions:move v,steps,cost:score})
+}
