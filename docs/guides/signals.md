@@ -52,7 +52,7 @@ Use `--assets path/to/docs` if the current directory is elsewhere. `--png` rende
 | **D**, **E**, **H** | Add data, export, show help |
 | **Tab**, **Shift+Tab**, **Enter**, **Escape** | Move focus, go back, activate, cancel |
 
-Embed the [Tower Road gauge](../web_signals_studio/gauge.html?ray=1701814378377) as an iframe. The ray is a UTC timestamp in milliseconds. Choose **Peak** or press **P** for the maximum and **Scan time** or **S** for the nearest observation. **Open channels** preserves the cursor.
+Embed the [Tower Road gauge](../web_signals_studio/gauge.html?ray=1701814378377) as an iframe. The ray is a UTC timestamp in milliseconds. Choose **Peak** or press **P** for the maximum and **Scan time** or **S** for the nearest observation. The marker follows the curve there and reads every value on the way. **M** turns the sound of the controls on and off. **Open channels** preserves the cursor.
 
 ```html
 <iframe title="Toutle River at Tower Road" width="720" height="404"
