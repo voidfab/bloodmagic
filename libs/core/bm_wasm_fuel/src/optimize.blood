@@ -1,0 +1,2613 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wasm_fuel
+
+priv const MVP_MAX_VEC_COUNT: u32 = 65536u32
+priv const MVP_OP_BR_TABLE: u8 = 0x0eu8
+priv const MVP_OP_CALL_INDIRECT: u8 = 0x11u8
+priv const MVP_I32_MIN: i32 = -2147483647i32 - 1i32
+priv const MVP_I64_MIN: i64 = -9223372036854775807i64 - 1i64
+
+/// Structured error returned by the pure-Blood Wasm MVP optimizer pipeline.
+pub struct WasmError {
+    pub kind: ParseErrorKind,
+    pub offset: u64,
+    pub message: str,
+}
+
+/// Constructs a `WasmError`.
+pub fn WasmError.new(kind: ParseErrorKind, offset: u64, message: str) -> WasmError {
+    WasmError { kind: kind, offset: offset, message: message.clone() }
+}
+
+/// Converts a `ParseError` into a `WasmError`.
+pub fn WasmError.from_parse_error(err: ParseError) -> WasmError {
+    WasmError { kind: err.kind, offset: err.offset, message: err.message.clone() }
+}
+
+/// Optimization result returned by `optimize_wasm_mvp`.
+pub struct OptResult {
+    pub bytes: std.bytes.Bytes,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub instrs_before: u64,
+    pub instrs_after: u64,
+    pub folds: u64,
+    pub peepholes: u64,
+    pub vacuumed: u64,
+    pub locals_removed: u64,
+    pub funcs_removed: u64,
+    pub passes_run: u32,
+}
+
+/// Copies the optimized `.wasm` bytes into an owned `Vec<u8>`.
+pub fn OptResult.to_vec(res: OptResult) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(res.bytes.len())
+    for i in 0u64..res.bytes.len() {
+        out.push(res.bytes.byte(i))
+    }
+    move out
+}
+
+/// Returns byte reduction in basis points (`10000` = 100.00%, clamped to `0` if not smaller).
+pub fn OptResult.byte_reduction_bps(res: OptResult) -> u64 {
+    if res.bytes_before == 0u64 || res.bytes_after >= res.bytes_before {
+        return 0u64
+    }
+    ((res.bytes_before - res.bytes_after) * 10000u64) / res.bytes_before
+}
+
+/// Decoded `br_table` target list stored alongside a function's `MvpOp` stream.
+pub struct MvpBrTable {
+    pub targets: Vec<u32>,
+    pub default_target: u32,
+}
+
+/// Copyable Wasm MVP instruction covering core `Op` plus `call_indirect` and `br_table`.
+@derive(Copy)
+pub enum MvpOp {
+    Core(Op),
+    CallIndirect(u32),
+    BrTable(u32),
+}
+
+/// Decoded Wasm MVP import descriptor.
+@derive(Copy)
+pub enum MvpImportDesc {
+    Func(u32),
+    Table(u8, MemoryLimits),
+    Memory(MemoryLimits),
+    Global(ValType, bool),
+}
+
+/// One decoded import entry from section 2.
+pub struct MvpImport {
+    pub module_name: str,
+    pub field_name: str,
+    pub desc: MvpImportDesc,
+}
+
+/// One decoded table entry from section 4.
+@derive(Copy)
+pub struct MvpTable {
+    pub elem_type: u8,
+    pub limits: MemoryLimits,
+}
+
+/// One decoded active element segment from section 9.
+pub struct MvpElem {
+    pub table_idx: u32,
+    pub offset: i32,
+    pub func_indices: Vec<u32>,
+}
+
+/// One decoded defined function body from sections 3 and 10.
+pub struct MvpFunc {
+    pub type_idx: u32,
+    pub local_types: Vec<ValType>,
+    pub ops: Vec<MvpOp>,
+    pub br_tables: Vec<MvpBrTable>,
+}
+
+/// One preserved raw custom section (id=0).
+pub struct MvpCustom {
+    pub name: str,
+    pub raw_payload: std.bytes.Bytes,
+}
+
+/// Full Wasm 1.0 MVP decoded module supporting all sections (0..11) for optimization.
+pub struct MvpModule {
+    pub types: Vec<FuncType>,
+    pub imports: Vec<MvpImport>,
+    pub tables: Vec<MvpTable>,
+    pub memory: Option<MemoryLimits>,
+    pub globals: Vec<GlobalDef>,
+    pub exports: Vec<ExportDef>,
+    pub start: Option<u32>,
+    pub elements: Vec<MvpElem>,
+    pub funcs: Vec<MvpFunc>,
+    pub data: Vec<DataDef>,
+    pub customs: Vec<MvpCustom>,
+}
+
+priv struct MvpReader {
+    data: std.bytes.Bytes,
+    pos: u64,
+    limit: u64,
+}
+
+priv fn mvp_reader_new(data: std.bytes.Bytes) -> MvpReader {
+    let lim = data.len()
+    MvpReader { data: data.clone(), pos: 0u64, limit: lim }
+}
+
+priv fn mvp_rem(r: MvpReader) -> u64 {
+    if r.pos < r.limit { r.limit - r.pos } else { 0u64 }
+}
+
+priv fn mvp_read_u8(mut r: MvpReader) -> Result<u8, WasmError> {
+    if r.pos >= r.limit {
+        return .Err(WasmError.new(.UnexpectedEof, r.pos, "unexpected eof"))
+    }
+    let b = r.data.byte(r.pos)
+    r.pos += 1u64
+    .Ok(b)
+}
+
+priv fn mvp_read_u32_le(mut r: MvpReader) -> Result<u32, WasmError> {
+    if mvp_rem(r) < 4u64 {
+        return .Err(WasmError.new(.UnexpectedEof, r.pos, "truncated u32"))
+    }
+    let b0 = r.data.byte(r.pos).to_u32()
+    let b1 = r.data.byte(r.pos + 1u64).to_u32()
+    let b2 = r.data.byte(r.pos + 2u64).to_u32()
+    let b3 = r.data.byte(r.pos + 3u64).to_u32()
+    r.pos += 4u64
+    .Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn mvp_read_u64_le(mut r: MvpReader) -> Result<u64, WasmError> {
+    let lo = mvp_read_u32_le(mut r)?.to_u64()
+    let hi = mvp_read_u32_le(mut r)?.to_u64()
+    .Ok(lo | (hi << 32u64))
+}
+
+priv fn mvp_read_varu32(mut r: MvpReader) -> Result<u32, WasmError> {
+    let start = r.pos
+    let result = 0u64
+    let shift = 0u64
+    for i in 0u64..5u64 {
+        let b = mvp_read_u8(mut r)?
+        if i == 4u64 && ((b & 0x80u8) != 0u8 || (b & 0xf0u8) != 0u8) {
+            return .Err(WasmError.new(.MalformedLeb128, start, "varuint32 overflow"))
+        }
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(result.to_u32())
+        }
+        shift += 7u64
+    }
+    .Err(WasmError.new(.MalformedLeb128, start, "unterminated varuint32"))
+}
+
+priv fn mvp_i32_to_u32(v: i32) -> u64 {
+    if v >= 0i32 {
+        v.to_u64()
+    } else {
+        (0x100000000u64 - (-(v.to_i64())).to_u64()) & 0xffffffffu64
+    }
+}
+
+priv fn mvp_u32_to_i32(bits_in: u64) -> i32 {
+    let bits = bits_in & 0xffffffffu64
+    if bits <= 0x7fffffffu64 {
+        bits.to_i32()
+    } else if bits == 0x80000000u64 {
+        MVP_I32_MIN
+    } else {
+        -((0x100000000u64 - bits).to_i32())
+    }
+}
+
+priv fn mvp_i64_to_u64(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else if v == MVP_I64_MIN {
+        0x8000000000000000u64
+    } else {
+        0xffffffffffffffffu64 - (-(v) - 1i64).to_u64()
+    }
+}
+
+priv fn mvp_u64_to_i64(bits: u64) -> i64 {
+    if bits <= 0x7fffffffffffffffu64 {
+        bits.to_i64()
+    } else if bits == 0x8000000000000000u64 {
+        MVP_I64_MIN
+    } else {
+        -((0xffffffffffffffffu64 - bits).to_i64()) - 1i64
+    }
+}
+
+priv fn mvp_arith_shr_i32(v: i32, sh: u64) -> i32 {
+    if sh == 0u64 { return v }
+    if sh >= 32u64 { return if v < 0i32 { -1i32 } else { 0i32 } }
+    let bits = mvp_i32_to_u32(v)
+    let shifted = if (bits & 0x80000000u64) != 0u64 {
+        ((bits >> sh) | (0xffffffffu64 << (32u64 - sh))) & 0xffffffffu64
+    } else {
+        bits >> sh
+    }
+    mvp_u32_to_i32(shifted)
+}
+
+priv fn mvp_arith_shr_i64(v: i64, sh: u64) -> i64 {
+    if sh == 0u64 { return v }
+    if sh >= 64u64 { return if v < 0i64 { -1i64 } else { 0i64 } }
+    let bits = mvp_i64_to_u64(v)
+    let shifted = if (bits & 0x8000000000000000u64) != 0u64 {
+        (bits >> sh) | (0xffffffffffffffffu64 << (64u64 - sh))
+    } else {
+        bits >> sh
+    }
+    mvp_u64_to_i64(shifted)
+}
+
+priv fn mvp_read_vars32(mut r: MvpReader) -> Result<i32, WasmError> {
+    let start = r.pos
+    let result = 0u64
+    let shift = 0u64
+    for i in 0u64..5u64 {
+        let b = mvp_read_u8(mut r)?
+        if i == 4u64 && (b & 0x80u8) != 0u8 {
+            return .Err(WasmError.new(.MalformedLeb128, start, "varsint32 overflow"))
+        }
+        result = result | (((b & 0x7fu8).to_u64() << shift) & 0xffffffffu64)
+        shift += 7u64
+        if (b & 0x80u8) == 0u8 {
+            if shift < 32u64 && (b & 0x40u8) != 0u8 {
+                result = result | ((0xffffffffu64 << shift) & 0xffffffffu64)
+            }
+            return .Ok(mvp_u32_to_i32(result & 0xffffffffu64))
+        }
+    }
+    .Err(WasmError.new(.MalformedLeb128, start, "unterminated varsint32"))
+}
+
+priv fn mvp_read_vars64(mut r: MvpReader) -> Result<i64, WasmError> {
+    let start = r.pos
+    let result = 0u64
+    let shift = 0u64
+    for i in 0u64..10u64 {
+        let b = mvp_read_u8(mut r)?
+        if i == 9u64 && (b & 0x80u8) != 0u8 {
+            return .Err(WasmError.new(.MalformedLeb128, start, "varsint64 overflow"))
+        }
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        shift += 7u64
+        if (b & 0x80u8) == 0u8 {
+            if shift < 64u64 && (b & 0x40u8) != 0u8 {
+                result = result | (0xffffffffffffffffu64 << shift)
+            }
+            return .Ok(mvp_u64_to_i64(result))
+        }
+    }
+    .Err(WasmError.new(.MalformedLeb128, start, "unterminated varsint64"))
+}
+
+priv fn mvp_read_name(mut r: MvpReader) -> Result<str, WasmError> {
+    let start = r.pos
+    let len = mvp_read_varu32(mut r)?.to_u64()
+    if len > mvp_rem(r) {
+        return .Err(WasmError.new(.UnexpectedEof, start, "name exceeds section bounds"))
+    }
+    let nb = std.bytes.Bytes.with_capacity(len)
+    for k in 0u64..len {
+        nb.push_byte(r.data.byte(r.pos + k))
+    }
+    r.pos += len
+    try {
+        .Ok(nb.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(WasmError.new(.InvalidUtf8, start, "invalid UTF-8 name"))
+    }
+}
+
+priv fn mvp_read_val_type(mut r: MvpReader) -> Result<ValType, WasmError> {
+    let off = r.pos
+    let b = mvp_read_u8(mut r)?
+    match ValType.from_wire(b) {
+        .Some(vt) => .Ok(vt),
+        .None => .Err(WasmError.new(.InvalidValType, off, "invalid value type")),
+    }
+}
+
+priv fn mvp_read_block_type(mut r: MvpReader) -> Result<BlockType, WasmError> {
+    let off = r.pos
+    let b = mvp_read_u8(mut r)?
+    if b == 0x40u8 {
+        return .Ok(.Empty)
+    }
+    match ValType.from_wire(b) {
+        .Some(vt) => .Ok(.Value(vt)),
+        .None => .Err(WasmError.new(.InvalidBlockType, off, "invalid block type")),
+    }
+}
+
+priv fn mvp_read_limits(mut r: MvpReader, cap_max: u32, check_cap: bool) -> Result<MemoryLimits, WasmError> {
+    let off = r.pos
+    let flag = mvp_read_u8(mut r)?
+    if flag != 0x00u8 && flag != 0x01u8 {
+        return .Err(WasmError.new(.InvalidLimits, off, "invalid limits flag"))
+    }
+    let mn = mvp_read_varu32(mut r)?
+    if check_cap && (mn > SPEC_MAX_PAGES || mn > cap_max) {
+        return .Err(WasmError.new(.MemoryLimitExceeded, off, "memory min exceeds cap"))
+    }
+    if flag == 0x01u8 {
+        let mx = mvp_read_varu32(mut r)?
+        if mx < mn {
+            return .Err(WasmError.new(.InvalidLimits, off, "limits max < min"))
+        }
+        if check_cap && mx > SPEC_MAX_PAGES {
+            return .Err(WasmError.new(.MemoryLimitExceeded, off, "memory max exceeds spec"))
+        }
+        return .Ok(MemoryLimits { min_pages: mn, max_pages: .Some(mx) })
+    }
+    .Ok(MemoryLimits { min_pages: mn, max_pages: .None })
+}
+
+priv fn mvp_read_const_expr(mut r: MvpReader, expected: ValType) -> Result<WasmVal, WasmError> {
+    let off = r.pos
+    let op = mvp_read_u8(mut r)?
+    let val = if op == OP_I32_CONST {
+        WasmVal.I32(mvp_read_vars32(mut r)?)
+    } else if op == OP_I64_CONST {
+        WasmVal.I64(mvp_read_vars64(mut r)?)
+    } else if op == OP_F32_CONST {
+        WasmVal.F32(std.f32.from_bits(mvp_read_u32_le(mut r)?))
+    } else if op == OP_F64_CONST {
+        WasmVal.F64(std.f64.from_bits(mvp_read_u64_le(mut r)?))
+    } else {
+        return .Err(WasmError.new(.InvalidGlobalInit, off, "unsupported const init opcode"))
+    }
+    if WasmVal.val_type(val) != expected {
+        return .Err(WasmError.new(.InvalidGlobalInit, off, "const init type mismatch"))
+    }
+    let end_b = mvp_read_u8(mut r)?
+    if end_b != OP_END {
+        return .Err(WasmError.new(.InvalidGlobalInit, r.pos, "missing end in const expr"))
+    }
+    .Ok(val)
+}
+
+priv fn mvp_read_memarg(mut r: MvpReader, max_align: u32) -> Result<MemArg, WasmError> {
+    let off = r.pos
+    let align = mvp_read_varu32(mut r)?
+    if align > max_align {
+        return .Err(WasmError.new(.InvalidAlignment, off, "alignment exceeds natural width"))
+    }
+    let offset = mvp_read_varu32(mut r)?
+    .Ok(MemArg { align: align, offset: offset })
+}
+
+priv fn mvp_str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn mvp_str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn mvp_decode_non_block_op(
+    mut r: MvpReader,
+    opcode: u8,
+    op_off: u64,
+    block_depth: u64,
+    total_funcs: u64,
+    total_locals: u64,
+    total_types: u64,
+    globals: Vec<GlobalDef>,
+    imported_globals_mut: Vec<bool>,
+    has_memory: bool,
+    has_table: bool,
+    mut br_tables: Vec<MvpBrTable>,
+) -> Result<MvpOp, WasmError> {
+    if opcode == OP_UNREACHABLE { return .Ok(.Core(.Unreachable)) }
+    if opcode == OP_NOP { return .Ok(.Core(.Nop)) }
+    if opcode == OP_BR {
+        let d = mvp_read_varu32(mut r)?
+        if d.to_u64() > block_depth {
+            return .Err(WasmError.new(.InvalidBranchDepth, op_off, "br depth out of bounds"))
+        }
+        return .Ok(.Core(.Br(d)))
+    }
+    if opcode == OP_BR_IF {
+        let d = mvp_read_varu32(mut r)?
+        if d.to_u64() > block_depth {
+            return .Err(WasmError.new(.InvalidBranchDepth, op_off, "br_if depth out of bounds"))
+        }
+        return .Ok(.Core(.BrIf(d)))
+    }
+    if opcode == MVP_OP_BR_TABLE {
+        let cnt = mvp_read_varu32(mut r)?
+        if cnt > MVP_MAX_VEC_COUNT {
+            return .Err(WasmError.new(.CountLimitExceeded, op_off, "br_table target count exceeds limit"))
+        }
+        let targets: Vec<u32> = Vec.with_capacity(cnt.to_u64())
+        for _i in 0u64..cnt.to_u64() {
+            let d = mvp_read_varu32(mut r)?
+            if d.to_u64() > block_depth {
+                return .Err(WasmError.new(.InvalidBranchDepth, op_off, "br_table depth out of bounds"))
+            }
+            targets.push(d)
+        }
+        let def = mvp_read_varu32(mut r)?
+        if def.to_u64() > block_depth {
+            return .Err(WasmError.new(.InvalidBranchDepth, op_off, "br_table default depth out of bounds"))
+        }
+        let idx = br_tables.len().to_u32()
+        br_tables.push(MvpBrTable { targets: move targets, default_target: def })
+        return .Ok(.BrTable(idx))
+    }
+    if opcode == OP_RETURN { return .Ok(.Core(.Return)) }
+    if opcode == OP_CALL {
+        let idx = mvp_read_varu32(mut r)?
+        if idx.to_u64() >= total_funcs {
+            return .Err(WasmError.new(.FuncIndexOutOfBounds, op_off, "call index out of bounds"))
+        }
+        return .Ok(.Core(.Call(idx)))
+    }
+    if opcode == MVP_OP_CALL_INDIRECT {
+        if !has_table {
+            return .Err(WasmError.new(.InvalidImport, op_off, "call_indirect requires table"))
+        }
+        let tidx = mvp_read_varu32(mut r)?
+        if tidx.to_u64() >= total_types {
+            return .Err(WasmError.new(.TypeIndexOutOfBounds, op_off, "call_indirect type out of bounds"))
+        }
+        let zero = mvp_read_u8(mut r)?
+        if zero != 0u8 {
+            return .Err(WasmError.new(.UnsupportedOpcode, op_off, "call_indirect reserved byte must be 0"))
+        }
+        return .Ok(.CallIndirect(tidx))
+    }
+    if opcode == OP_DROP { return .Ok(.Core(.Drop)) }
+    if opcode == OP_SELECT { return .Ok(.Core(.Select)) }
+    if opcode == OP_LOCAL_GET {
+        let idx = mvp_read_varu32(mut r)?
+        if idx.to_u64() >= total_locals {
+            return .Err(WasmError.new(.LocalIndexOutOfBounds, op_off, "local.get out of bounds"))
+        }
+        return .Ok(.Core(.LocalGet(idx)))
+    }
+    if opcode == OP_LOCAL_SET {
+        let idx = mvp_read_varu32(mut r)?
+        if idx.to_u64() >= total_locals {
+            return .Err(WasmError.new(.LocalIndexOutOfBounds, op_off, "local.set out of bounds"))
+        }
+        return .Ok(.Core(.LocalSet(idx)))
+    }
+    if opcode == OP_LOCAL_TEE {
+        let idx = mvp_read_varu32(mut r)?
+        if idx.to_u64() >= total_locals {
+            return .Err(WasmError.new(.LocalIndexOutOfBounds, op_off, "local.tee out of bounds"))
+        }
+        return .Ok(.Core(.LocalTee(idx)))
+    }
+    let total_globals = imported_globals_mut.len() + globals.len()
+    if opcode == OP_GLOBAL_GET {
+        let idx = mvp_read_varu32(mut r)?
+        if idx.to_u64() >= total_globals {
+            return .Err(WasmError.new(.GlobalIndexOutOfBounds, op_off, "global.get out of bounds"))
+        }
+        return .Ok(.Core(.GlobalGet(idx)))
+    }
+    if opcode == OP_GLOBAL_SET {
+        let idx = mvp_read_varu32(mut r)?
+        let iu = idx.to_u64()
+        if iu >= total_globals {
+            return .Err(WasmError.new(.GlobalIndexOutOfBounds, op_off, "global.set out of bounds"))
+        }
+        let is_mut = if iu < imported_globals_mut.len() {
+            imported_globals_mut[iu]
+        } else {
+            globals[iu - imported_globals_mut.len()].mutable
+        }
+        if !is_mut {
+            return .Err(WasmError.new(.ImmutableGlobalSet, op_off, "cannot set immutable global"))
+        }
+        return .Ok(.Core(.GlobalSet(idx)))
+    }
+    if opcode == OP_I32_LOAD {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Load(mvp_read_memarg(mut r, 2u32)?)))
+    }
+    if opcode == OP_I64_LOAD {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I64Load(mvp_read_memarg(mut r, 3u32)?)))
+    }
+    if opcode == OP_F32_LOAD {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.F32Load(mvp_read_memarg(mut r, 2u32)?)))
+    }
+    if opcode == OP_F64_LOAD {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.F64Load(mvp_read_memarg(mut r, 3u32)?)))
+    }
+    if opcode == OP_I32_LOAD8_S {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Load8S(mvp_read_memarg(mut r, 0u32)?)))
+    }
+    if opcode == OP_I32_LOAD8_U {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Load8U(mvp_read_memarg(mut r, 0u32)?)))
+    }
+    if opcode == OP_I32_LOAD16_S {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Load16S(mvp_read_memarg(mut r, 1u32)?)))
+    }
+    if opcode == OP_I32_LOAD16_U {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Load16U(mvp_read_memarg(mut r, 1u32)?)))
+    }
+    if opcode == OP_I32_STORE {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Store(mvp_read_memarg(mut r, 2u32)?)))
+    }
+    if opcode == OP_I64_STORE {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I64Store(mvp_read_memarg(mut r, 3u32)?)))
+    }
+    if opcode == OP_F32_STORE {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.F32Store(mvp_read_memarg(mut r, 2u32)?)))
+    }
+    if opcode == OP_F64_STORE {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.F64Store(mvp_read_memarg(mut r, 3u32)?)))
+    }
+    if opcode == OP_I32_STORE8 {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Store8(mvp_read_memarg(mut r, 0u32)?)))
+    }
+    if opcode == OP_I32_STORE16 {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        return .Ok(.Core(.I32Store16(mvp_read_memarg(mut r, 1u32)?)))
+    }
+    if opcode == OP_MEMORY_SIZE {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        if mvp_read_u8(mut r)? != 0u8 { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "memory.size reserved byte must be 0")) }
+        return .Ok(.Core(.MemorySize))
+    }
+    if opcode == OP_MEMORY_GROW {
+        if !has_memory { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "no linear memory")) }
+        if mvp_read_u8(mut r)? != 0u8 { return .Err(WasmError.new(.MemoryIndexOutOfBounds, op_off, "memory.grow reserved byte must be 0")) }
+        return .Ok(.Core(.MemoryGrow))
+    }
+    if opcode == OP_I32_CONST { return .Ok(.Core(.I32Const(mvp_read_vars32(mut r)?))) }
+    if opcode == OP_I64_CONST { return .Ok(.Core(.I64Const(mvp_read_vars64(mut r)?))) }
+    if opcode == OP_F32_CONST { return .Ok(.Core(.F32Const(std.f32.from_bits(mvp_read_u32_le(mut r)?)))) }
+    if opcode == OP_F64_CONST { return .Ok(.Core(.F64Const(std.f64.from_bits(mvp_read_u64_le(mut r)?)))) }
+    if opcode == OP_I32_EQZ { return .Ok(.Core(.I32Eqz)) }
+    if opcode == OP_I32_EQ { return .Ok(.Core(.I32Eq)) }
+    if opcode == OP_I32_NE { return .Ok(.Core(.I32Ne)) }
+    if opcode == OP_I32_LT_S { return .Ok(.Core(.I32LtS)) }
+    if opcode == OP_I32_LT_U { return .Ok(.Core(.I32LtU)) }
+    if opcode == OP_I32_GT_S { return .Ok(.Core(.I32GtS)) }
+    if opcode == OP_I32_GT_U { return .Ok(.Core(.I32GtU)) }
+    if opcode == OP_I32_LE_S { return .Ok(.Core(.I32LeS)) }
+    if opcode == OP_I32_LE_U { return .Ok(.Core(.I32LeU)) }
+    if opcode == OP_I32_GE_S { return .Ok(.Core(.I32GeS)) }
+    if opcode == OP_I32_GE_U { return .Ok(.Core(.I32GeU)) }
+    if opcode == OP_I64_EQZ { return .Ok(.Core(.I64Eqz)) }
+    if opcode == OP_I64_EQ { return .Ok(.Core(.I64Eq)) }
+    if opcode == OP_I64_NE { return .Ok(.Core(.I64Ne)) }
+    if opcode == OP_I64_LT_S { return .Ok(.Core(.I64LtS)) }
+    if opcode == OP_I64_LT_U { return .Ok(.Core(.I64LtU)) }
+    if opcode == OP_I64_GT_S { return .Ok(.Core(.I64GtS)) }
+    if opcode == OP_I64_GT_U { return .Ok(.Core(.I64GtU)) }
+    if opcode == OP_I64_LE_S { return .Ok(.Core(.I64LeS)) }
+    if opcode == OP_I64_LE_U { return .Ok(.Core(.I64LeU)) }
+    if opcode == OP_I64_GE_S { return .Ok(.Core(.I64GeS)) }
+    if opcode == OP_I64_GE_U { return .Ok(.Core(.I64GeU)) }
+    if opcode == OP_F32_EQ { return .Ok(.Core(.F32Eq)) }
+    if opcode == OP_F32_NE { return .Ok(.Core(.F32Ne)) }
+    if opcode == OP_F32_LT { return .Ok(.Core(.F32Lt)) }
+    if opcode == OP_F32_GT { return .Ok(.Core(.F32Gt)) }
+    if opcode == OP_F32_LE { return .Ok(.Core(.F32Le)) }
+    if opcode == OP_F32_GE { return .Ok(.Core(.F32Ge)) }
+    if opcode == OP_F64_EQ { return .Ok(.Core(.F64Eq)) }
+    if opcode == OP_F64_NE { return .Ok(.Core(.F64Ne)) }
+    if opcode == OP_F64_LT { return .Ok(.Core(.F64Lt)) }
+    if opcode == OP_F64_GT { return .Ok(.Core(.F64Gt)) }
+    if opcode == OP_F64_LE { return .Ok(.Core(.F64Le)) }
+    if opcode == OP_F64_GE { return .Ok(.Core(.F64Ge)) }
+    if opcode == OP_I32_CLZ { return .Ok(.Core(.I32Clz)) }
+    if opcode == OP_I32_CTZ { return .Ok(.Core(.I32Ctz)) }
+    if opcode == OP_I32_POPCNT { return .Ok(.Core(.I32Popcnt)) }
+    if opcode == OP_I32_ADD { return .Ok(.Core(.I32Add)) }
+    if opcode == OP_I32_SUB { return .Ok(.Core(.I32Sub)) }
+    if opcode == OP_I32_MUL { return .Ok(.Core(.I32Mul)) }
+    if opcode == OP_I32_DIV_S { return .Ok(.Core(.I32DivS)) }
+    if opcode == OP_I32_DIV_U { return .Ok(.Core(.I32DivU)) }
+    if opcode == OP_I32_REM_S { return .Ok(.Core(.I32RemS)) }
+    if opcode == OP_I32_REM_U { return .Ok(.Core(.I32RemU)) }
+    if opcode == OP_I32_AND { return .Ok(.Core(.I32And)) }
+    if opcode == OP_I32_OR { return .Ok(.Core(.I32Or)) }
+    if opcode == OP_I32_XOR { return .Ok(.Core(.I32Xor)) }
+    if opcode == OP_I32_SHL { return .Ok(.Core(.I32Shl)) }
+    if opcode == OP_I32_SHR_S { return .Ok(.Core(.I32ShrS)) }
+    if opcode == OP_I32_SHR_U { return .Ok(.Core(.I32ShrU)) }
+    if opcode == OP_I32_ROTL { return .Ok(.Core(.I32Rotl)) }
+    if opcode == OP_I32_ROTR { return .Ok(.Core(.I32Rotr)) }
+    if opcode == OP_I64_CLZ { return .Ok(.Core(.I64Clz)) }
+    if opcode == OP_I64_CTZ { return .Ok(.Core(.I64Ctz)) }
+    if opcode == OP_I64_POPCNT { return .Ok(.Core(.I64Popcnt)) }
+    if opcode == OP_I64_ADD { return .Ok(.Core(.I64Add)) }
+    if opcode == OP_I64_SUB { return .Ok(.Core(.I64Sub)) }
+    if opcode == OP_I64_MUL { return .Ok(.Core(.I64Mul)) }
+    if opcode == OP_I64_DIV_S { return .Ok(.Core(.I64DivS)) }
+    if opcode == OP_I64_DIV_U { return .Ok(.Core(.I64DivU)) }
+    if opcode == OP_I64_REM_S { return .Ok(.Core(.I64RemS)) }
+    if opcode == OP_I64_REM_U { return .Ok(.Core(.I64RemU)) }
+    if opcode == OP_I64_AND { return .Ok(.Core(.I64And)) }
+    if opcode == OP_I64_OR { return .Ok(.Core(.I64Or)) }
+    if opcode == OP_I64_XOR { return .Ok(.Core(.I64Xor)) }
+    if opcode == OP_I64_SHL { return .Ok(.Core(.I64Shl)) }
+    if opcode == OP_I64_SHR_S { return .Ok(.Core(.I64ShrS)) }
+    if opcode == OP_I64_SHR_U { return .Ok(.Core(.I64ShrU)) }
+    if opcode == OP_I64_ROTL { return .Ok(.Core(.I64Rotl)) }
+    if opcode == OP_I64_ROTR { return .Ok(.Core(.I64Rotr)) }
+    if opcode == OP_F32_ABS { return .Ok(.Core(.F32Abs)) }
+    if opcode == OP_F32_NEG { return .Ok(.Core(.F32Neg)) }
+    if opcode == OP_F32_SQRT { return .Ok(.Core(.F32Sqrt)) }
+    if opcode == OP_F32_ADD { return .Ok(.Core(.F32Add)) }
+    if opcode == OP_F32_SUB { return .Ok(.Core(.F32Sub)) }
+    if opcode == OP_F32_MUL { return .Ok(.Core(.F32Mul)) }
+    if opcode == OP_F32_DIV { return .Ok(.Core(.F32Div)) }
+    if opcode == OP_F32_MIN { return .Ok(.Core(.F32Min)) }
+    if opcode == OP_F32_MAX { return .Ok(.Core(.F32Max)) }
+    if opcode == OP_F64_ABS { return .Ok(.Core(.F64Abs)) }
+    if opcode == OP_F64_NEG { return .Ok(.Core(.F64Neg)) }
+    if opcode == OP_F64_SQRT { return .Ok(.Core(.F64Sqrt)) }
+    if opcode == OP_F64_ADD { return .Ok(.Core(.F64Add)) }
+    if opcode == OP_F64_SUB { return .Ok(.Core(.F64Sub)) }
+    if opcode == OP_F64_MUL { return .Ok(.Core(.F64Mul)) }
+    if opcode == OP_F64_DIV { return .Ok(.Core(.F64Div)) }
+    if opcode == OP_F64_MIN { return .Ok(.Core(.F64Min)) }
+    if opcode == OP_F64_MAX { return .Ok(.Core(.F64Max)) }
+    if opcode == OP_I32_WRAP_I64 { return .Ok(.Core(.I32WrapI64)) }
+    if opcode == OP_I64_EXTEND_I32_S { return .Ok(.Core(.I64ExtendI32S)) }
+    if opcode == OP_I64_EXTEND_I32_U { return .Ok(.Core(.I64ExtendI32U)) }
+    if opcode == OP_F32_CONVERT_I32_S { return .Ok(.Core(.F32ConvertI32S)) }
+    if opcode == OP_F32_DEMOTE_F64 { return .Ok(.Core(.F32DemoteF64)) }
+    if opcode == OP_F64_CONVERT_I32_S { return .Ok(.Core(.F64ConvertI32S)) }
+    if opcode == OP_F64_PROMOTE_F32 { return .Ok(.Core(.F64PromoteF32)) }
+    .Err(WasmError.new(.UnsupportedOpcode, op_off, "unsupported wasm mvp opcode"))
+}
+
+/// Decodes a binary Wasm 1.0 MVP module (sections 0..11) with full structural bounds checking.
+pub fn decode_mvp_module(bytes: std.bytes.Bytes, max_pages: u32) -> Result<MvpModule, WasmError> {
+    if bytes.len() > MAX_MODULE_BYTES {
+        return .Err(WasmError.new(.ModuleTooLarge, 0u64, "module exceeds maximum byte cap"))
+    }
+    let r = mvp_reader_new(bytes)
+    if mvp_rem(r) < 8u64 {
+        return .Err(WasmError.new(.UnexpectedEof, 0u64, "module shorter than 8-byte header"))
+    }
+    let m0 = mvp_read_u8(mut r)?
+    let m1 = mvp_read_u8(mut r)?
+    let m2 = mvp_read_u8(mut r)?
+    let m3 = mvp_read_u8(mut r)?
+    if m0 != WASM_MAGIC_0 || m1 != WASM_MAGIC_1 || m2 != WASM_MAGIC_2 || m3 != WASM_MAGIC_3 {
+        return .Err(WasmError.new(.BadMagic, 0u64, "invalid wasm magic header"))
+    }
+    if mvp_read_u32_le(mut r)? != WASM_VERSION {
+        return .Err(WasmError.new(.UnsupportedVersion, 4u64, "unsupported wasm binary version"))
+    }
+
+    let types: Vec<FuncType> = []
+    let imports: Vec<MvpImport> = []
+    let func_type_indices: Vec<u32> = []
+    let tables: Vec<MvpTable> = []
+    let memory: Option<MemoryLimits> = .None
+    let globals: Vec<GlobalDef> = []
+    let exports: Vec<ExportDef> = []
+    let start_fn: Option<u32> = .None
+    let elements: Vec<MvpElem> = []
+    let funcs: Vec<MvpFunc> = []
+    let data_segs: Vec<DataDef> = []
+    let customs: Vec<MvpCustom> = []
+    let imported_func_count = 0u64
+    let imported_table_count = 0u64
+    let imported_mem_count = 0u64
+    let imported_globals_mut: Vec<bool> = []
+    let last_sec_id = 0u8
+
+    while mvp_rem(r) > 0u64 {
+        let sec_off = r.pos
+        let sec_id = mvp_read_u8(mut r)?
+        if sec_id > SEC_DATA {
+            return .Err(WasmError.new(.UnknownSectionId, sec_off, "unknown wasm mvp section id"))
+        }
+        if sec_id != SEC_CUSTOM {
+            if sec_id <= last_sec_id {
+                return .Err(WasmError.new(.SectionOutOfOrder, sec_off, "duplicate or out-of-order section"))
+            }
+            last_sec_id = sec_id
+        }
+        let sec_len = mvp_read_varu32(mut r)?.to_u64()
+        if sec_len > mvp_rem(r) {
+            return .Err(WasmError.new(.UnexpectedEof, sec_off, "section length exceeds module bytes"))
+        }
+        let payload_start = r.pos
+        let sec_end = r.pos + sec_len
+        let saved_limit = r.limit
+        r.limit = sec_end
+
+        if sec_id == SEC_CUSTOM {
+            let cname = mvp_read_name(mut r)?
+            let raw = std.bytes.Bytes.with_capacity(sec_len)
+            for k in 0u64..sec_len {
+                raw.push_byte(bytes.byte(payload_start + k))
+            }
+            customs.push(MvpCustom { name: cname, raw_payload: move raw })
+            r.pos = sec_end
+        } else if sec_id == SEC_TYPE {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt > MVP_MAX_VEC_COUNT {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "type count exceeds limit"))
+            }
+            for _i in 0u64..cnt.to_u64() {
+                let foff = r.pos
+                if mvp_read_u8(mut r)? != 0x60u8 {
+                    return .Err(WasmError.new(.InvalidFuncType, foff, "expected 0x60 function type"))
+                }
+                let pc = mvp_read_varu32(mut r)?
+                if pc > MAX_LOCALS.to_u32() {
+                    return .Err(WasmError.new(.TooManyLocals, r.pos, "too many function parameters"))
+                }
+                let ps: Vec<ValType> = Vec.with_capacity(pc.to_u64())
+                for _p in 0u64..pc.to_u64() { ps.push(mvp_read_val_type(mut r)?) }
+                let rc = mvp_read_varu32(mut r)?
+                if rc > 1u32 {
+                    return .Err(WasmError.new(.InvalidFuncType, r.pos, "MVP supports at most 1 result"))
+                }
+                let rs: Vec<ValType> = Vec.with_capacity(rc.to_u64())
+                for _res in 0u64..rc.to_u64() { rs.push(mvp_read_val_type(mut r)?) }
+                types.push(FuncType { params: move ps, results: move rs })
+            }
+        } else if sec_id == SEC_IMPORT {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt > MVP_MAX_VEC_COUNT {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "import count exceeds limit"))
+            }
+            for _i in 0u64..cnt.to_u64() {
+                let ioff = r.pos
+                let mname = mvp_read_name(mut r)?
+                let fname = mvp_read_name(mut r)?
+                let kb = mvp_read_u8(mut r)?
+                let desc = if kb == 0x00u8 {
+                    let tidx = mvp_read_varu32(mut r)?
+                    if tidx.to_u64() >= types.len() {
+                        return .Err(WasmError.new(.TypeIndexOutOfBounds, ioff, "import type index out of bounds"))
+                    }
+                    imported_func_count += 1u64
+                    MvpImportDesc.Func(tidx)
+                } else if kb == 0x01u8 {
+                    let et = mvp_read_u8(mut r)?
+                    if et != 0x70u8 {
+                        return .Err(WasmError.new(.InvalidImport, ioff, "MVP table elem type must be funcref"))
+                    }
+                    let lim = mvp_read_limits(mut r, max_pages, false)?
+                    imported_table_count += 1u64
+                    MvpImportDesc.Table(et, lim)
+                } else if kb == 0x02u8 {
+                    let lim = mvp_read_limits(mut r, max_pages, true)?
+                    imported_mem_count += 1u64
+                    MvpImportDesc.Memory(lim)
+                } else if kb == 0x03u8 {
+                    let vt = mvp_read_val_type(mut r)?
+                    let mf = mvp_read_u8(mut r)?
+                    if mf != 0x00u8 && mf != 0x01u8 {
+                        return .Err(WasmError.new(.InvalidMutFlag, ioff, "invalid global import mutability"))
+                    }
+                    imported_globals_mut.push(mf == 0x01u8)
+                    MvpImportDesc.Global(vt, mf == 0x01u8)
+                } else {
+                    return .Err(WasmError.new(.InvalidImport, ioff, "unknown import descriptor kind"))
+                }
+                imports.push(MvpImport { module_name: mname, field_name: fname, desc: desc })
+            }
+        } else if sec_id == SEC_FUNCTION {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt > MVP_MAX_VEC_COUNT {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "function count exceeds limit"))
+            }
+            for _i in 0u64..cnt.to_u64() {
+                let foff = r.pos
+                let tidx = mvp_read_varu32(mut r)?
+                if tidx.to_u64() >= types.len() {
+                    return .Err(WasmError.new(.TypeIndexOutOfBounds, foff, "function type index out of bounds"))
+                }
+                func_type_indices.push(tidx)
+            }
+        } else if sec_id == SEC_TABLE {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt.to_u64() + imported_table_count > 1u64 {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "MVP allows at most 1 table"))
+            }
+            for _i in 0u64..cnt.to_u64() {
+                let toff = r.pos
+                let et = mvp_read_u8(mut r)?
+                if et != 0x70u8 {
+                    return .Err(WasmError.new(.InvalidLimits, toff, "MVP table elem type must be funcref"))
+                }
+                let lim = mvp_read_limits(mut r, max_pages, false)?
+                tables.push(MvpTable { elem_type: et, limits: lim })
+            }
+        } else if sec_id == SEC_MEMORY {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt.to_u64() + imported_mem_count > 1u64 {
+                return .Err(WasmError.new(.MemoryIndexOutOfBounds, sec_off, "MVP allows at most 1 memory"))
+            }
+            if cnt == 1u32 {
+                memory = .Some(mvp_read_limits(mut r, max_pages, true)?)
+            }
+        } else if sec_id == SEC_GLOBAL {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt > MVP_MAX_VEC_COUNT {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "global count exceeds limit"))
+            }
+            for _i in 0u64..cnt.to_u64() {
+                let vt = mvp_read_val_type(mut r)?
+                let moff = r.pos
+                let mf = mvp_read_u8(mut r)?
+                if mf != 0x00u8 && mf != 0x01u8 {
+                    return .Err(WasmError.new(.InvalidMutFlag, moff, "invalid global mutability flag"))
+                }
+                let init_v = mvp_read_const_expr(mut r, vt)?
+                globals.push(GlobalDef { val_type: vt, mutable: mf == 0x01u8, init_val: init_v })
+            }
+        } else if sec_id == SEC_EXPORT {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt > MVP_MAX_VEC_COUNT {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "export count exceeds limit"))
+            }
+            let total_funcs = imported_func_count + func_type_indices.len()
+            let total_tables = imported_table_count + tables.len()
+            let has_mem = imported_mem_count > 0u64 || match memory { .Some(_) => true, .None => false }
+            let total_globals = imported_globals_mut.len() + globals.len()
+            for _i in 0u64..cnt.to_u64() {
+                let eoff = r.pos
+                let ename = mvp_read_name(mut r)?
+                for prev in 0u64..exports.len() {
+                    if mvp_str_eq(exports[prev].name, ename) {
+                        return .Err(WasmError.new(.DuplicateExport, eoff, "duplicate export name"))
+                    }
+                }
+                let kb = mvp_read_u8(mut r)?
+                let idx = mvp_read_varu32(mut r)?
+                let ekind = if kb == 0x00u8 {
+                    if idx.to_u64() >= total_funcs {
+                        return .Err(WasmError.new(.FuncIndexOutOfBounds, eoff, "export func index out of bounds"))
+                    }
+                    ExportKind.Func
+                } else if kb == 0x01u8 {
+                    if idx.to_u64() >= total_tables {
+                        return .Err(WasmError.new(.CountLimitExceeded, eoff, "export table index out of bounds"))
+                    }
+                    ExportKind.Table
+                } else if kb == 0x02u8 {
+                    if !has_mem || idx != 0u32 {
+                        return .Err(WasmError.new(.MemoryIndexOutOfBounds, eoff, "export memory index out of bounds"))
+                    }
+                    ExportKind.Memory
+                } else if kb == 0x03u8 {
+                    if idx.to_u64() >= total_globals {
+                        return .Err(WasmError.new(.GlobalIndexOutOfBounds, eoff, "export global index out of bounds"))
+                    }
+                    ExportKind.Global
+                } else {
+                    return .Err(WasmError.new(.InvalidExportKind, eoff, "invalid export kind byte"))
+                }
+                exports.push(ExportDef { name: ename, kind: ekind, index: idx })
+            }
+        } else if sec_id == SEC_START {
+            let sidx = mvp_read_varu32(mut r)?
+            let total_funcs = imported_func_count + func_type_indices.len()
+            if sidx.to_u64() >= total_funcs {
+                return .Err(WasmError.new(.FuncIndexOutOfBounds, sec_off, "start func index out of bounds"))
+            }
+            start_fn = .Some(sidx)
+        } else if sec_id == SEC_ELEMENT {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt > MVP_MAX_VEC_COUNT {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "element segment count exceeds limit"))
+            }
+            let total_funcs = imported_func_count + func_type_indices.len()
+            let total_tables = imported_table_count + tables.len()
+            for _i in 0u64..cnt.to_u64() {
+                let eoff = r.pos
+                let tidx = mvp_read_varu32(mut r)?
+                if tidx.to_u64() >= total_tables {
+                    return .Err(WasmError.new(.CountLimitExceeded, eoff, "element table index out of bounds"))
+                }
+                let off_val = mvp_read_const_expr(mut r, .I32)?
+                let off_i32 = match off_val { .I32(v) => v, _ => 0i32 }
+                let fcnt = mvp_read_varu32(mut r)?
+                if fcnt > MVP_MAX_VEC_COUNT {
+                    return .Err(WasmError.new(.CountLimitExceeded, eoff, "element func count exceeds limit"))
+                }
+                let fidxs: Vec<u32> = Vec.with_capacity(fcnt.to_u64())
+                for _k in 0u64..fcnt.to_u64() {
+                    let fidx = mvp_read_varu32(mut r)?
+                    if fidx.to_u64() >= total_funcs {
+                        return .Err(WasmError.new(.FuncIndexOutOfBounds, r.pos, "element func index out of bounds"))
+                    }
+                    fidxs.push(fidx)
+                }
+                elements.push(MvpElem { table_idx: tidx, offset: off_i32, func_indices: move fidxs })
+            }
+        } else if sec_id == SEC_CODE {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt.to_u64() != func_type_indices.len() {
+                return .Err(WasmError.new(.FunctionCodeCountMismatch, sec_off, "code count does not match function count"))
+            }
+            let total_funcs = imported_func_count + func_type_indices.len()
+            let has_mem = imported_mem_count > 0u64 || match memory { .Some(_) => true, .None => false }
+            let has_tab = imported_table_count > 0u64 || tables.len() > 0u64
+            for fi in 0u64..cnt.to_u64() {
+                let boff = r.pos
+                let bsz = mvp_read_varu32(mut r)?.to_u64()
+                if bsz > mvp_rem(r) {
+                    return .Err(WasmError.new(.UnexpectedEof, boff, "function body exceeds code section"))
+                }
+                let body_end = r.pos + bsz
+                let prev_lim = r.limit
+                r.limit = body_end
+
+                let tidx = func_type_indices[fi]
+                let pcount = types[tidx.to_u64()].params.len()
+                let ltypes: Vec<ValType> = Vec.with_capacity(pcount)
+                for p in 0u64..pcount {
+                    ltypes.push(types[tidx.to_u64()].params[p])
+                }
+                let decl_groups = mvp_read_varu32(mut r)?
+                for _g in 0u64..decl_groups.to_u64() {
+                    let lc = mvp_read_varu32(mut r)?.to_u64()
+                    let lvt = mvp_read_val_type(mut r)?
+                    if ltypes.len() + lc > MAX_LOCALS {
+                        return .Err(WasmError.new(.TooManyLocals, r.pos, "function local count exceeds limit"))
+                    }
+                    for _k in 0u64..lc { ltypes.push(lvt) }
+                }
+
+                let ops: Vec<MvpOp> = []
+                let br_tables: Vec<MvpBrTable> = []
+                let is_if_stack: Vec<bool> = []
+                let has_else_stack: Vec<bool> = []
+                let done = false
+                while !done {
+                    let op_off = r.pos
+                    let opcode = mvp_read_u8(mut r)?
+                    if opcode == OP_END {
+                        if is_if_stack.len() == 0u64 {
+                            done = true
+                        } else {
+                            let _ = is_if_stack.pop() catch { NotFound { .. } => false }
+                            let _ = has_else_stack.pop() catch { NotFound { .. } => false }
+                            ops.push(.Core(.End))
+                        }
+                    } else if opcode == OP_ELSE {
+                        if is_if_stack.len() == 0u64 {
+                            return .Err(WasmError.new(.UnbalancedControlFlow, op_off, "unexpected else outside if"))
+                        }
+                        let top = is_if_stack.len() - 1u64
+                        if !is_if_stack[top] || has_else_stack[top] {
+                            return .Err(WasmError.new(.UnbalancedControlFlow, op_off, "unexpected or duplicate else"))
+                        }
+                        has_else_stack[top] = true
+                        ops.push(.Core(.Else))
+                    } else if opcode == OP_BLOCK || opcode == OP_LOOP || opcode == OP_IF {
+                        if is_if_stack.len() >= MAX_BLOCK_DEPTH {
+                            return .Err(WasmError.new(.BlockDepthExceeded, op_off, "block depth exceeded"))
+                        }
+                        let bt = mvp_read_block_type(mut r)?
+                        is_if_stack.push(opcode == OP_IF)
+                        has_else_stack.push(false)
+                        if opcode == OP_BLOCK { ops.push(.Core(.Block(bt))) }
+                        else if opcode == OP_LOOP { ops.push(.Core(.Loop(bt))) }
+                        else { ops.push(.Core(.If(bt))) }
+                    } else {
+                        let decoded = mvp_decode_non_block_op(
+                            mut r,
+                            opcode,
+                            op_off,
+                            is_if_stack.len(),
+                            total_funcs,
+                            ltypes.len(),
+                            types.len(),
+                            globals,
+                            imported_globals_mut,
+                            has_mem,
+                            has_tab,
+                            mut br_tables,
+                        )?
+                        ops.push(decoded)
+                    }
+                }
+                if r.pos != body_end {
+                    return .Err(WasmError.new(.SectionLengthMismatch, r.pos, "trailing bytes in function body"))
+                }
+                r.limit = prev_lim
+                funcs.push(MvpFunc {
+                    type_idx: tidx,
+                    local_types: move ltypes,
+                    ops: move ops,
+                    br_tables: move br_tables,
+                })
+            }
+        } else if sec_id == SEC_DATA {
+            let cnt = mvp_read_varu32(mut r)?
+            if cnt > MVP_MAX_VEC_COUNT {
+                return .Err(WasmError.new(.CountLimitExceeded, sec_off, "data segment count exceeds limit"))
+            }
+            let has_mem = imported_mem_count > 0u64 || match memory { .Some(_) => true, .None => false }
+            for _i in 0u64..cnt.to_u64() {
+                let doff = r.pos
+                let midx = mvp_read_varu32(mut r)?
+                if !has_mem || midx != 0u32 {
+                    return .Err(WasmError.new(.MemoryIndexOutOfBounds, doff, "data segment references missing memory"))
+                }
+                let off_val = mvp_read_const_expr(mut r, .I32)?
+                let off_i32 = match off_val { .I32(v) => v, _ => 0i32 }
+                if off_i32 < 0i32 {
+                    return .Err(WasmError.new(.InvalidDataOffset, doff, "negative data segment offset"))
+                }
+                let dlen = mvp_read_varu32(mut r)?.to_u64()
+                if dlen > mvp_rem(r) {
+                    return .Err(WasmError.new(.UnexpectedEof, doff, "truncated data segment payload"))
+                }
+                let seg = std.bytes.Bytes.with_capacity(dlen)
+                for k in 0u64..dlen { seg.push_byte(r.data.byte(r.pos + k)) }
+                r.pos += dlen
+                data_segs.push(DataDef { mem_idx: midx, offset: off_i32.to_u32(), bytes: move seg })
+            }
+        }
+
+        if r.pos != sec_end {
+            return .Err(WasmError.new(.SectionLengthMismatch, r.pos, "section byte count mismatch"))
+        }
+        r.limit = saved_limit
+    }
+
+    if funcs.len() != func_type_indices.len() {
+        return .Err(WasmError.new(.FunctionCodeCountMismatch, r.pos, "missing code section"))
+    }
+
+    .Ok(MvpModule {
+        types: move types,
+        imports: move imports,
+        tables: move tables,
+        memory: memory,
+        globals: move globals,
+        exports: move exports,
+        start: start_fn,
+        elements: move elements,
+        funcs: move funcs,
+        data: move data_segs,
+        customs: move customs,
+    })
+}
+
+priv fn mvp_i64_wrap_add(a: i64, b: i64) -> i64 {
+    let ua = mvp_i64_to_u64(a)
+    let ub = mvp_i64_to_u64(b)
+    let sum = if ua > 0xffffffffffffffffu64 - ub {
+        ub - (0xffffffffffffffffu64 - ua) - 1u64
+    } else {
+        ua + ub
+    }
+    mvp_u64_to_i64(sum)
+}
+
+priv fn mvp_i64_wrap_sub(a: i64, b: i64) -> i64 {
+    let ua = mvp_i64_to_u64(a)
+    let ub = mvp_i64_to_u64(b)
+    let diff = if ua >= ub {
+        ua - ub
+    } else {
+        0xffffffffffffffffu64 - (ub - ua) + 1u64
+    }
+    mvp_u64_to_i64(diff)
+}
+
+priv fn mvp_i64_wrap_mul(a: i64, b: i64) -> i64 {
+    let ua = mvp_i64_to_u64(a)
+    let ub = mvp_i64_to_u64(b)
+    let acc = 0u64
+    let cur = ua
+    let mul = ub
+    while mul != 0u64 {
+        if (mul & 1u64) != 0u64 {
+            acc = if acc > 0xffffffffffffffffu64 - cur {
+                cur - (0xffffffffffffffffu64 - acc) - 1u64
+            } else {
+                acc + cur
+            }
+        }
+        cur = cur << 1u64
+        mul = mul >> 1u64
+    }
+    mvp_u64_to_i64(acc)
+}
+
+priv fn mvp_clz32(bits: u64) -> i32 {
+    let x = bits & 0xffffffffu64
+    if x == 0u64 { return 32i32 }
+    let c = 0i32
+    let mask = 0x80000000u64
+    while mask != 0u64 && (x & mask) == 0u64 { c += 1i32; mask = mask >> 1u64 }
+    c
+}
+
+priv fn mvp_ctz32(bits: u64) -> i32 {
+    let x = bits & 0xffffffffu64
+    if x == 0u64 { return 32i32 }
+    let c = 0i32
+    while (x & 1u64) == 0u64 { c += 1i32; x = x >> 1u64 }
+    c
+}
+
+priv fn mvp_popcnt32(bits: u64) -> i32 {
+    let x = bits & 0xffffffffu64
+    let c = 0i32
+    while x != 0u64 { if (x & 1u64) != 0u64 { c += 1i32 }; x = x >> 1u64 }
+    c
+}
+
+priv fn mvp_clz64(bits: u64) -> i64 {
+    if bits == 0u64 { return 64i64 }
+    let c = 0i64
+    let mask = 0x8000000000000000u64
+    while mask != 0u64 && (bits & mask) == 0u64 { c += 1i64; mask = mask >> 1u64 }
+    c
+}
+
+priv fn mvp_ctz64(bits: u64) -> i64 {
+    if bits == 0u64 { return 64i64 }
+    let c = 0i64
+    let x = bits
+    while (x & 1u64) == 0u64 { c += 1i64; x = x >> 1u64 }
+    c
+}
+
+priv fn mvp_popcnt64(bits: u64) -> i64 {
+    let c = 0i64
+    let x = bits
+    while x != 0u64 { if (x & 1u64) != 0u64 { c += 1i64 }; x = x >> 1u64 }
+    c
+}
+
+priv fn mvp_fold_unary(prev: Op, op: Op) -> Option<Op> {
+    match prev {
+        .I32Const(a) => {
+            let ua = mvp_i32_to_u32(a)
+            match op {
+                .I32Eqz => .Some(.I32Const(if a == 0i32 { 1i32 } else { 0i32 })),
+                .I32Clz => .Some(.I32Const(mvp_clz32(ua))),
+                .I32Ctz => .Some(.I32Const(mvp_ctz32(ua))),
+                .I32Popcnt => .Some(.I32Const(mvp_popcnt32(ua))),
+                .I64ExtendI32S => .Some(.I64Const(a.to_i64())),
+                .I64ExtendI32U => .Some(.I64Const(mvp_u64_to_i64(ua))),
+                _ => .None,
+            }
+        },
+        .I64Const(a) => {
+            let ua = mvp_i64_to_u64(a)
+            match op {
+                .I64Eqz => .Some(.I32Const(if a == 0i64 { 1i32 } else { 0i32 })),
+                .I64Clz => .Some(.I64Const(mvp_clz64(ua))),
+                .I64Ctz => .Some(.I64Const(mvp_ctz64(ua))),
+                .I64Popcnt => .Some(.I64Const(mvp_popcnt64(ua))),
+                .I32WrapI64 => .Some(.I32Const(mvp_u32_to_i32(ua & 0xffffffffu64))),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn mvp_fold_binary_i32(a: i32, b: i32, op: Op) -> Option<Op> {
+    let ua = mvp_i32_to_u32(a)
+    let ub = mvp_i32_to_u32(b)
+    let sh = ub & 31u64
+    match op {
+        .I32Add => .Some(.I32Const(mvp_u32_to_i32((ua + ub) & 0xffffffffu64))),
+        .I32Sub => .Some(.I32Const(mvp_u32_to_i32((ua + 0x100000000u64 - ub) & 0xffffffffu64))),
+        .I32Mul => .Some(.I32Const(mvp_u32_to_i32((ua * ub) & 0xffffffffu64))),
+        .I32DivS => {
+            if b == 0i32 || (a == MVP_I32_MIN && b == -1i32) { .None }
+            else { .Some(.I32Const(a / b)) }
+        },
+        .I32DivU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I32Const(mvp_u32_to_i32(ua / ub))) }
+        },
+        .I32RemS => {
+            if b == 0i32 { .None }
+            else if a == MVP_I32_MIN && b == -1i32 { .Some(.I32Const(0i32)) }
+            else { .Some(.I32Const(a % b)) }
+        },
+        .I32RemU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I32Const(mvp_u32_to_i32(ua % ub))) }
+        },
+        .I32And => .Some(.I32Const(mvp_u32_to_i32(ua & ub))),
+        .I32Or => .Some(.I32Const(mvp_u32_to_i32(ua | ub))),
+        .I32Xor => .Some(.I32Const(mvp_u32_to_i32(ua ^ ub))),
+        .I32Shl => .Some(.I32Const(mvp_u32_to_i32((ua << sh) & 0xffffffffu64))),
+        .I32ShrS => .Some(.I32Const(mvp_arith_shr_i32(a, sh))),
+        .I32ShrU => .Some(.I32Const(mvp_u32_to_i32(ua >> sh))),
+        .I32Rotl => {
+            let r = if sh == 0u64 { ua } else { ((ua << sh) | (ua >> (32u64 - sh))) & 0xffffffffu64 }
+            .Some(.I32Const(mvp_u32_to_i32(r)))
+        },
+        .I32Rotr => {
+            let r = if sh == 0u64 { ua } else { ((ua >> sh) | (ua << (32u64 - sh))) & 0xffffffffu64 }
+            .Some(.I32Const(mvp_u32_to_i32(r)))
+        },
+        .I32Eq => .Some(.I32Const(if a == b { 1i32 } else { 0i32 })),
+        .I32Ne => .Some(.I32Const(if a != b { 1i32 } else { 0i32 })),
+        .I32LtS => .Some(.I32Const(if a < b { 1i32 } else { 0i32 })),
+        .I32LtU => .Some(.I32Const(if ua < ub { 1i32 } else { 0i32 })),
+        .I32GtS => .Some(.I32Const(if a > b { 1i32 } else { 0i32 })),
+        .I32GtU => .Some(.I32Const(if ua > ub { 1i32 } else { 0i32 })),
+        .I32LeS => .Some(.I32Const(if a <= b { 1i32 } else { 0i32 })),
+        .I32LeU => .Some(.I32Const(if ua <= ub { 1i32 } else { 0i32 })),
+        .I32GeS => .Some(.I32Const(if a >= b { 1i32 } else { 0i32 })),
+        .I32GeU => .Some(.I32Const(if ua >= ub { 1i32 } else { 0i32 })),
+        _ => .None,
+    }
+}
+
+priv fn mvp_fold_binary_i64(a: i64, b: i64, op: Op) -> Option<Op> {
+    let ua = mvp_i64_to_u64(a)
+    let ub = mvp_i64_to_u64(b)
+    let sh = ub & 63u64
+    match op {
+        .I64Add => .Some(.I64Const(mvp_i64_wrap_add(a, b))),
+        .I64Sub => .Some(.I64Const(mvp_i64_wrap_sub(a, b))),
+        .I64Mul => .Some(.I64Const(mvp_i64_wrap_mul(a, b))),
+        .I64DivS => {
+            if b == 0i64 || (a == MVP_I64_MIN && b == -1i64) { .None }
+            else { .Some(.I64Const(a / b)) }
+        },
+        .I64DivU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I64Const(mvp_u64_to_i64(ua / ub))) }
+        },
+        .I64RemS => {
+            if b == 0i64 { .None }
+            else if a == MVP_I64_MIN && b == -1i64 { .Some(.I64Const(0i64)) }
+            else { .Some(.I64Const(a % b)) }
+        },
+        .I64RemU => {
+            if ub == 0u64 { .None }
+            else { .Some(.I64Const(mvp_u64_to_i64(ua % ub))) }
+        },
+        .I64And => .Some(.I64Const(mvp_u64_to_i64(ua & ub))),
+        .I64Or => .Some(.I64Const(mvp_u64_to_i64(ua | ub))),
+        .I64Xor => .Some(.I64Const(mvp_u64_to_i64(ua ^ ub))),
+        .I64Shl => .Some(.I64Const(mvp_u64_to_i64(ua << sh))),
+        .I64ShrS => .Some(.I64Const(mvp_arith_shr_i64(a, sh))),
+        .I64ShrU => .Some(.I64Const(mvp_u64_to_i64(ua >> sh))),
+        .I64Rotl => {
+            let r = if sh == 0u64 { ua } else { (ua << sh) | (ua >> (64u64 - sh)) }
+            .Some(.I64Const(mvp_u64_to_i64(r)))
+        },
+        .I64Rotr => {
+            let r = if sh == 0u64 { ua } else { (ua >> sh) | (ua << (64u64 - sh)) }
+            .Some(.I64Const(mvp_u64_to_i64(r)))
+        },
+        .I64Eq => .Some(.I32Const(if a == b { 1i32 } else { 0i32 })),
+        .I64Ne => .Some(.I32Const(if a != b { 1i32 } else { 0i32 })),
+        .I64LtS => .Some(.I32Const(if a < b { 1i32 } else { 0i32 })),
+        .I64LtU => .Some(.I32Const(if ua < ub { 1i32 } else { 0i32 })),
+        .I64GtS => .Some(.I32Const(if a > b { 1i32 } else { 0i32 })),
+        .I64GtU => .Some(.I32Const(if ua > ub { 1i32 } else { 0i32 })),
+        .I64LeS => .Some(.I32Const(if a <= b { 1i32 } else { 0i32 })),
+        .I64LeU => .Some(.I32Const(if ua <= ub { 1i32 } else { 0i32 })),
+        .I64GeS => .Some(.I32Const(if a >= b { 1i32 } else { 0i32 })),
+        .I64GeU => .Some(.I32Const(if ua >= ub { 1i32 } else { 0i32 })),
+        _ => .None,
+    }
+}
+
+priv fn mvp_pop_op(mut out: Vec<MvpOp>) {
+    let _ = out.pop() catch { NotFound { .. } => MvpOp.Core(.Nop) }
+}
+
+priv fn mvp_same_const_type(a: Op, b: Op) -> bool {
+    match a {
+        .I32Const(_) => match b { .I32Const(_) => true, _ => false },
+        .I64Const(_) => match b { .I64Const(_) => true, _ => false },
+        .F32Const(_) => match b { .F32Const(_) => true, _ => false },
+        .F64Const(_) => match b { .F64Const(_) => true, _ => false },
+        _ => false,
+    }
+}
+
+priv fn mvp_fold_constants_ops(ops: Vec<MvpOp>) -> (Vec<MvpOp>, u64) {
+    let out: Vec<MvpOp> = Vec.with_capacity(ops.len())
+    let folds = 0u64
+    for i in 0u64..ops.len() {
+        let cur = ops[i]
+        let handled = false
+        match cur {
+            .Core(op) => {
+                let n = out.len()
+                // Constant select: [Const(a), Const(b), I32Const(c), Select] -> [Const(a or b)]
+                if !handled && n >= 3u64 {
+                    match op {
+                        .Select => {
+                            match out[n - 3u64] {
+                                .Core(ca) => match out[n - 2u64] {
+                                    .Core(cb) => match out[n - 1u64] {
+                                        .Core(.I32Const(cond)) => {
+                                            if mvp_same_const_type(ca, cb) {
+                                                mvp_pop_op(mut out)
+                                                mvp_pop_op(mut out)
+                                                mvp_pop_op(mut out)
+                                                out.push(.Core(if cond != 0i32 { ca } else { cb }))
+                                                folds += 1u64
+                                                handled = true
+                                            }
+                                        },
+                                        _ => {},
+                                    },
+                                    _ => {},
+                                },
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                // Binary i32/i64 folding
+                if !handled && n >= 2u64 {
+                    match out[n - 2u64] {
+                        .Core(.I32Const(a)) => match out[n - 1u64] {
+                            .Core(.I32Const(b)) => match mvp_fold_binary_i32(a, b, op) {
+                                .Some(res) => {
+                                    mvp_pop_op(mut out)
+                                    mvp_pop_op(mut out)
+                                    out.push(.Core(res))
+                                    folds += 1u64
+                                    handled = true
+                                },
+                                .None => {},
+                            },
+                            _ => {},
+                        },
+                        .Core(.I64Const(a)) => match out[n - 1u64] {
+                            .Core(.I64Const(b)) => match mvp_fold_binary_i64(a, b, op) {
+                                .Some(res) => {
+                                    mvp_pop_op(mut out)
+                                    mvp_pop_op(mut out)
+                                    out.push(.Core(res))
+                                    folds += 1u64
+                                    handled = true
+                                },
+                                .None => {},
+                            },
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                }
+                // Unary folding (eqz, clz, ctz, popcnt, wrap/extend)
+                if !handled && n >= 1u64 {
+                    match out[n - 1u64] {
+                        .Core(prev) => match mvp_fold_unary(prev, op) {
+                            .Some(res) => {
+                                mvp_pop_op(mut out)
+                                out.push(.Core(res))
+                                folds += 1u64
+                                handled = true
+                            },
+                            .None => {},
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !handled {
+            out.push(cur)
+        }
+    }
+    (move out, folds)
+}
+
+priv fn mvp_is_pure_producer(op: Op) -> bool {
+    match op {
+        .I32Const(_) => true,
+        .I64Const(_) => true,
+        .F32Const(_) => true,
+        .F64Const(_) => true,
+        .LocalGet(_) => true,
+        .GlobalGet(_) => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_is_pure_get(op: Op) -> bool {
+    match op {
+        .LocalGet(_) => true,
+        .GlobalGet(_) => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_produces_bool(op: Op) -> bool {
+    match op {
+        .I32Eqz => true, .I32Eq => true, .I32Ne => true,
+        .I32LtS => true, .I32LtU => true, .I32GtS => true, .I32GtU => true,
+        .I32LeS => true, .I32LeU => true, .I32GeS => true, .I32GeU => true,
+        .I64Eqz => true, .I64Eq => true, .I64Ne => true,
+        .I64LtS => true, .I64LtU => true, .I64GtS => true, .I64GtU => true,
+        .I64LeS => true, .I64LeU => true, .I64GeS => true, .I64GeU => true,
+        .F32Eq => true, .F32Ne => true, .F32Lt => true, .F32Gt => true, .F32Le => true, .F32Ge => true,
+        .F64Eq => true, .F64Ne => true, .F64Lt => true, .F64Gt => true, .F64Le => true, .F64Ge => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_negate_int_cmp(op: Op) -> Option<Op> {
+    match op {
+        .I32Eq => .Some(.I32Ne),
+        .I32Ne => .Some(.I32Eq),
+        .I32LtS => .Some(.I32GeS),
+        .I32LtU => .Some(.I32GeU),
+        .I32GtS => .Some(.I32LeS),
+        .I32GtU => .Some(.I32LeU),
+        .I32LeS => .Some(.I32GtS),
+        .I32LeU => .Some(.I32GtU),
+        .I32GeS => .Some(.I32LtS),
+        .I32GeU => .Some(.I32LtU),
+        .I64Eq => .Some(.I64Ne),
+        .I64Ne => .Some(.I64Eq),
+        .I64LtS => .Some(.I64GeS),
+        .I64LtU => .Some(.I64GeU),
+        .I64GtS => .Some(.I64LeS),
+        .I64GtU => .Some(.I64LeU),
+        .I64LeS => .Some(.I64GtS),
+        .I64LeU => .Some(.I64GtU),
+        .I64GeS => .Some(.I64LtS),
+        .I64GeU => .Some(.I64LtU),
+        _ => .None,
+    }
+}
+
+priv fn mvp_is_i32_rhs_zero_id(op: Op) -> bool {
+    match op {
+        .I32Add => true, .I32Sub => true, .I32Or => true, .I32Xor => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_is_i32_shift_rot(op: Op) -> bool {
+    match op {
+        .I32Shl => true, .I32ShrS => true, .I32ShrU => true, .I32Rotl => true, .I32Rotr => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_is_i32_rhs_one_id(op: Op) -> bool {
+    match op {
+        .I32Mul => true, .I32DivS => true, .I32DivU => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_is_i64_rhs_zero_id(op: Op) -> bool {
+    match op {
+        .I64Add => true, .I64Sub => true, .I64Or => true, .I64Xor => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_is_i64_shift_rot(op: Op) -> bool {
+    match op {
+        .I64Shl => true, .I64ShrS => true, .I64ShrU => true, .I64Rotl => true, .I64Rotr => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_is_i64_rhs_one_id(op: Op) -> bool {
+    match op {
+        .I64Mul => true, .I64DivS => true, .I64DivU => true,
+        _ => false,
+    }
+}
+
+priv fn mvp_peephole_ops(ops: Vec<MvpOp>, remove_nops: bool, do_peephole: bool) -> (Vec<MvpOp>, u64) {
+    let out: Vec<MvpOp> = Vec.with_capacity(ops.len())
+    let count = 0u64
+    for i in 0u64..ops.len() {
+        let cur = ops[i]
+        let handled = false
+        match cur {
+            .Core(op) => {
+                if remove_nops {
+                    match op {
+                        .Nop => {
+                            count += 1u64
+                            handled = true
+                        },
+                        _ => {},
+                    }
+                }
+                if !handled && do_peephole {
+                    let n = out.len()
+                    // Double i32.eqz when value below is known boolean
+                    if n >= 2u64 {
+                        match op {
+                            .I32Eqz => match out[n - 1u64] {
+                                .Core(.I32Eqz) => match out[n - 2u64] {
+                                    .Core(bop) => {
+                                        if mvp_produces_bool(bop) {
+                                            mvp_pop_op(mut out)
+                                            count += 1u64
+                                            handled = true
+                                        }
+                                    },
+                                    _ => {},
+                                },
+                                _ => {},
+                            },
+                            _ => {},
+                        }
+                    }
+                    // Left-side commutative identities with single pure get
+                    if !handled && n >= 2u64 {
+                        match out[n - 1u64] {
+                            .Core(mid) => {
+                                if mvp_is_pure_get(mid) {
+                                    match out[n - 2u64] {
+                                        .Core(.I32Const(c)) => {
+                                            let match_id = (c == 0i32 && match op { .I32Add => true, .I32Or => true, .I32Xor => true, _ => false })
+                                                || (c == 1i32 && match op { .I32Mul => true, _ => false })
+                                                || (c == -1i32 && match op { .I32And => true, _ => false })
+                                            if match_id {
+                                                mvp_pop_op(mut out)
+                                                mvp_pop_op(mut out)
+                                                out.push(.Core(mid))
+                                                count += 1u64
+                                                handled = true
+                                            }
+                                        },
+                                        .Core(.I64Const(c)) => {
+                                            let match_id = (c == 0i64 && match op { .I64Add => true, .I64Or => true, .I64Xor => true, _ => false })
+                                                || (c == 1i64 && match op { .I64Mul => true, _ => false })
+                                                || (c == -1i64 && match op { .I64And => true, _ => false })
+                                            if match_id {
+                                                mvp_pop_op(mut out)
+                                                mvp_pop_op(mut out)
+                                                out.push(.Core(mid))
+                                                count += 1u64
+                                                handled = true
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    // Single-predecessor peepholes
+                    if !handled && n >= 1u64 {
+                        match out[n - 1u64] {
+                            .Core(prev) => {
+                                match op {
+                                    .Drop => {
+                                        match prev {
+                                            .LocalTee(idx) => {
+                                                mvp_pop_op(mut out)
+                                                out.push(.Core(.LocalSet(idx)))
+                                                count += 1u64
+                                                handled = true
+                                            },
+                                            _ => {
+                                                if mvp_is_pure_producer(prev) {
+                                                    mvp_pop_op(mut out)
+                                                    count += 1u64
+                                                    handled = true
+                                                }
+                                            },
+                                        }
+                                    },
+                                    .LocalGet(idx) => match prev {
+                                        .LocalSet(sidx) => {
+                                            if sidx == idx {
+                                                mvp_pop_op(mut out)
+                                                out.push(.Core(.LocalTee(idx)))
+                                                count += 1u64
+                                                handled = true
+                                            }
+                                        },
+                                        _ => {},
+                                    },
+                                    .LocalSet(idx) => match prev {
+                                        .LocalGet(gidx) => {
+                                            if gidx == idx {
+                                                mvp_pop_op(mut out)
+                                                count += 1u64
+                                                handled = true
+                                            }
+                                        },
+                                        _ => {},
+                                    },
+                                    .I32Eqz => match mvp_negate_int_cmp(prev) {
+                                        .Some(neg) => {
+                                            mvp_pop_op(mut out)
+                                            out.push(.Core(neg))
+                                            count += 1u64
+                                            handled = true
+                                        },
+                                        .None => {},
+                                    },
+                                    .BrIf(depth) => match prev {
+                                        .I32Const(cond) => {
+                                            mvp_pop_op(mut out)
+                                            if cond != 0i32 {
+                                                out.push(.Core(.Br(depth)))
+                                            }
+                                            count += 1u64
+                                            handled = true
+                                        },
+                                        _ => {},
+                                    },
+                                    _ => match prev {
+                                        .I32Const(c) => {
+                                            let is_id = (c == 0i32 && mvp_is_i32_rhs_zero_id(op))
+                                                || ((mvp_i32_to_u32(c) & 31u64) == 0u64 && mvp_is_i32_shift_rot(op))
+                                                || (c == 1i32 && mvp_is_i32_rhs_one_id(op))
+                                                || (c == -1i32 && match op { .I32And => true, _ => false })
+                                            if is_id {
+                                                mvp_pop_op(mut out)
+                                                count += 1u64
+                                                handled = true
+                                            }
+                                        },
+                                        .I64Const(c) => {
+                                            let is_id = (c == 0i64 && mvp_is_i64_rhs_zero_id(op))
+                                                || ((mvp_i64_to_u64(c) & 63u64) == 0u64 && mvp_is_i64_shift_rot(op))
+                                                || (c == 1i64 && mvp_is_i64_rhs_one_id(op))
+                                                || (c == -1i64 && match op { .I64And => true, _ => false })
+                                            if is_id {
+                                                mvp_pop_op(mut out)
+                                                count += 1u64
+                                                handled = true
+                                            }
+                                        },
+                                        _ => {},
+                                    },
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !handled {
+            out.push(cur)
+        }
+    }
+    (move out, count)
+}
+
+priv fn mvp_vacuum_ops(ops: Vec<MvpOp>) -> (Vec<MvpOp>, u64) {
+    let out: Vec<MvpOp> = Vec.with_capacity(ops.len())
+    let removed = 0u64
+    let dead = false
+    let dead_nest = 0u64
+    for i in 0u64..ops.len() {
+        let cur = ops[i]
+        if !dead {
+            out.push(cur)
+            match cur {
+                .Core(.Unreachable) => { dead = true; dead_nest = 0u64 },
+                .Core(.Br(_)) => { dead = true; dead_nest = 0u64 },
+                .Core(.Return) => { dead = true; dead_nest = 0u64 },
+                .BrTable(_) => { dead = true; dead_nest = 0u64 },
+                _ => {},
+            }
+        } else {
+            match cur {
+                .Core(.Block(_)) => { dead_nest += 1u64; removed += 1u64 },
+                .Core(.Loop(_)) => { dead_nest += 1u64; removed += 1u64 },
+                .Core(.If(_)) => { dead_nest += 1u64; removed += 1u64 },
+                .Core(.Else) => {
+                    if dead_nest == 0u64 {
+                        dead = false
+                        out.push(.Core(.Else))
+                    } else {
+                        removed += 1u64
+                    }
+                },
+                .Core(.End) => {
+                    if dead_nest == 0u64 {
+                        dead = false
+                        out.push(.Core(.End))
+                    } else {
+                        dead_nest -= 1u64
+                        removed += 1u64
+                    }
+                },
+                _ => { removed += 1u64 },
+            }
+        }
+    }
+    (move out, removed)
+}
+
+priv fn mvp_compact_func_locals(mut func: MvpFunc, param_count: u64) -> u64 {
+    let total = func.local_types.len()
+    if total <= param_count { return 0u64 }
+    let used: Vec<bool> = Vec.with_capacity(total)
+    for i in 0u64..total { used.push(i < param_count) }
+    for i in 0u64..func.ops.len() {
+        match func.ops[i] {
+            .Core(.LocalGet(idx)) => { if idx.to_u64() < total { used[idx.to_u64()] = true } },
+            .Core(.LocalSet(idx)) => { if idx.to_u64() < total { used[idx.to_u64()] = true } },
+            .Core(.LocalTee(idx)) => { if idx.to_u64() < total { used[idx.to_u64()] = true } },
+            _ => {},
+        }
+    }
+    let remap: Vec<u32> = Vec.with_capacity(total)
+    let new_locals: Vec<ValType> = Vec.with_capacity(total)
+    let removed = 0u64
+    for i in 0u64..total {
+        if used[i] {
+            remap.push(new_locals.len().to_u32())
+            new_locals.push(func.local_types[i])
+        } else {
+            remap.push(0u32)
+            removed += 1u64
+        }
+    }
+    if removed == 0u64 { return 0u64 }
+    func.local_types = move new_locals
+    for i in 0u64..func.ops.len() {
+        match func.ops[i] {
+            .Core(.LocalGet(idx)) => { func.ops[i] = .Core(.LocalGet(remap[idx.to_u64()])) },
+            .Core(.LocalSet(idx)) => { func.ops[i] = .Core(.LocalSet(remap[idx.to_u64()])) },
+            .Core(.LocalTee(idx)) => { func.ops[i] = .Core(.LocalTee(remap[idx.to_u64()])) },
+            _ => {},
+        }
+    }
+    removed
+}
+
+priv fn mvp_ops_from_core(ops: Vec<Op>) -> Vec<MvpOp> {
+    let out: Vec<MvpOp> = Vec.with_capacity(ops.len())
+    for i in 0u64..ops.len() { out.push(.Core(ops[i])) }
+    move out
+}
+
+priv fn mvp_ops_to_core(ops: Vec<MvpOp>) -> Vec<Op> {
+    let out: Vec<Op> = Vec.with_capacity(ops.len())
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Core(op) => out.push(op),
+            _ => {},
+        }
+    }
+    move out
+}
+
+/// Folds constant `i32`/`i64` arithmetic, bitwise, shift, comparison, `eqz`, and `select` chains while preserving traps.
+pub fn fold_constants(ops: Vec<Op>) -> (Vec<Op>, u64) {
+    let (res, n) = mvp_fold_constants_ops(mvp_ops_from_core(ops))
+    (mvp_ops_to_core(res), n)
+}
+
+/// Eliminates algebraic identities, `const; drop`, `local.tee x; drop`, `nop`s, and redundant boolean `i32.eqz`.
+pub fn peephole(ops: Vec<Op>) -> (Vec<Op>, u64) {
+    let (res, n) = mvp_peephole_ops(mvp_ops_from_core(ops), true, true)
+    (mvp_ops_to_core(res), n)
+}
+
+/// Prunes unreachable instructions after `unreachable`, `return`, or `br` up to enclosing `else`/`end` boundaries.
+pub fn vacuum_unreachable(ops: Vec<Op>) -> (Vec<Op>, u64) {
+    let (res, n) = mvp_vacuum_ops(mvp_ops_from_core(ops))
+    (mvp_ops_to_core(res), n)
+}
+
+/// Removes unreferenced non-parameter locals and rewrites `local.get`/`local.set`/`local.tee` indices.
+pub fn compact_locals(
+    ops: Vec<Op>,
+    local_types: Vec<ValType>,
+    param_count: u64,
+) -> (Vec<Op>, Vec<ValType>, u64) {
+    let empty_bt: Vec<MvpBrTable> = []
+    let f = MvpFunc {
+        type_idx: 0u32,
+        local_types: local_types.clone(),
+        ops: mvp_ops_from_core(ops),
+        br_tables: move empty_bt,
+    }
+    let removed = mvp_compact_func_locals(mut f, param_count)
+    (mvp_ops_to_core(f.ops), f.local_types, removed)
+}
+
+priv fn mvp_clone_func(f: MvpFunc) -> MvpFunc {
+    let bts: Vec<MvpBrTable> = Vec.with_capacity(f.br_tables.len())
+    for i in 0u64..f.br_tables.len() {
+        bts.push(MvpBrTable {
+            targets: f.br_tables[i].targets.clone(),
+            default_target: f.br_tables[i].default_target,
+        })
+    }
+    MvpFunc {
+        type_idx: f.type_idx,
+        local_types: f.local_types.clone(),
+        ops: f.ops.clone(),
+        br_tables: move bts,
+    }
+}
+
+priv fn mvp_imported_func_count(imports: Vec<MvpImport>) -> u64 {
+    let c = 0u64
+    for i in 0u64..imports.len() {
+        match imports[i].desc {
+            .Func(_) => { c += 1u64 },
+            _ => {},
+        }
+    }
+    c
+}
+
+/// Marks functions reachable from exports, `start`, and element tables, drops dead internal functions, and rewrites all indices.
+pub fn dce_functions(mut m: MvpModule) -> u64 {
+    let num_defined = m.funcs.len()
+    if num_defined == 0u64 { return 0u64 }
+    let num_imports = mvp_imported_func_count(m.imports)
+    let total_funcs = num_imports + num_defined
+    let reachable: Vec<bool> = Vec.with_capacity(total_funcs)
+    for _i in 0u64..total_funcs { reachable.push(false) }
+    let worklist: Vec<u32> = []
+
+    for i in 0u64..m.exports.len() {
+        match m.exports[i].kind {
+            .Func => {
+                let idx = m.exports[i].index.to_u64()
+                if idx < total_funcs && !reachable[idx] {
+                    reachable[idx] = true
+                    worklist.push(m.exports[i].index)
+                }
+            },
+            _ => {},
+        }
+    }
+    match m.start {
+        .Some(sidx) => {
+            let su = sidx.to_u64()
+            if su < total_funcs && !reachable[su] {
+                reachable[su] = true
+                worklist.push(sidx)
+            }
+        },
+        .None => {},
+    }
+    for ei in 0u64..m.elements.len() {
+        for fi in 0u64..m.elements[ei].func_indices.len() {
+            let fidx = m.elements[ei].func_indices[fi]
+            let fu = fidx.to_u64()
+            if fu < total_funcs && !reachable[fu] {
+                reachable[fu] = true
+                worklist.push(fidx)
+            }
+        }
+    }
+
+    let head = 0u64
+    while head < worklist.len() {
+        let cur = worklist[head].to_u64()
+        head += 1u64
+        if cur >= num_imports {
+            let def_idx = cur - num_imports
+            let ops = m.funcs[def_idx].ops
+            for oi in 0u64..ops.len() {
+                match ops[oi] {
+                    .Core(.Call(callee)) => {
+                        let cu = callee.to_u64()
+                        if cu < total_funcs && !reachable[cu] {
+                            reachable[cu] = true
+                            worklist.push(callee)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    let remap: Vec<u32> = Vec.with_capacity(total_funcs)
+    for i in 0u64..num_imports { remap.push(i.to_u32()) }
+    let new_funcs: Vec<MvpFunc> = []
+    let removed = 0u64
+    for di in 0u64..num_defined {
+        let old_idx = num_imports + di
+        if reachable[old_idx] {
+            let new_idx = (num_imports + new_funcs.len()).to_u32()
+            remap.push(new_idx)
+            new_funcs.push(mvp_clone_func(m.funcs[di]))
+        } else {
+            remap.push(0u32)
+            removed += 1u64
+        }
+    }
+    if removed == 0u64 { return 0u64 }
+
+    for fi in 0u64..new_funcs.len() {
+        for oi in 0u64..new_funcs[fi].ops.len() {
+            match new_funcs[fi].ops[oi] {
+                .Core(.Call(callee)) => {
+                    new_funcs[fi].ops[oi] = .Core(.Call(remap[callee.to_u64()]))
+                },
+                _ => {},
+            }
+        }
+    }
+    m.funcs = move new_funcs
+
+    for i in 0u64..m.exports.len() {
+        match m.exports[i].kind {
+            .Func => { m.exports[i].index = remap[m.exports[i].index.to_u64()] },
+            _ => {},
+        }
+    }
+    match m.start {
+        .Some(sidx) => { m.start = .Some(remap[sidx.to_u64()]) },
+        .None => {},
+    }
+    for ei in 0u64..m.elements.len() {
+        for fi in 0u64..m.elements[ei].func_indices.len() {
+            let old = m.elements[ei].func_indices[fi].to_u64()
+            m.elements[ei].func_indices[fi] = remap[old]
+        }
+    }
+    removed
+}
+
+priv fn mvp_func_types_eq(a: FuncType, b: FuncType) -> bool {
+    if a.params.len() != b.params.len() || a.results.len() != b.results.len() { return false }
+    for i in 0u64..a.params.len() { if a.params[i] != b.params[i] { return false } }
+    for i in 0u64..a.results.len() { if a.results[i] != b.results[i] { return false } }
+    true
+}
+
+priv fn mvp_dedup_types(mut m: MvpModule) -> u64 {
+    let old_n = m.types.len()
+    if old_n <= 1u64 { return 0u64 }
+    let new_types: Vec<FuncType> = []
+    let remap: Vec<u32> = Vec.with_capacity(old_n)
+    let removed = 0u64
+    for i in 0u64..old_n {
+        let found = false
+        let mapped = 0u32
+        for j in 0u64..new_types.len() {
+            if mvp_func_types_eq(m.types[i], new_types[j]) {
+                found = true
+                mapped = j.to_u32()
+                break
+            }
+        }
+        if found {
+            remap.push(mapped)
+            removed += 1u64
+        } else {
+            let idx = new_types.len().to_u32()
+            new_types.push(FuncType {
+                params: m.types[i].params.clone(),
+                results: m.types[i].results.clone(),
+            })
+            remap.push(idx)
+        }
+    }
+    if removed == 0u64 { return 0u64 }
+    m.types = move new_types
+    for i in 0u64..m.imports.len() {
+        match m.imports[i].desc {
+            .Func(tidx) => { m.imports[i].desc = .Func(remap[tidx.to_u64()]) },
+            _ => {},
+        }
+    }
+    for i in 0u64..m.funcs.len() {
+        m.funcs[i].type_idx = remap[m.funcs[i].type_idx.to_u64()]
+        for oi in 0u64..m.funcs[i].ops.len() {
+            match m.funcs[i].ops[oi] {
+                .CallIndirect(tidx) => { m.funcs[i].ops[oi] = .CallIndirect(remap[tidx.to_u64()]) },
+                _ => {},
+            }
+        }
+    }
+    removed
+}
+
+priv fn mvp_should_strip_custom(name: str, cfg: OptConfig) -> bool {
+    if cfg.strip_custom { return true }
+    if cfg.strip_names {
+        if mvp_str_eq(name, "name") || mvp_str_starts_with(name, ".debug_") || mvp_str_eq(name, "sourceMappingURL") {
+            return true
+        }
+    }
+    if cfg.strip_producers {
+        if mvp_str_eq(name, "producers") || mvp_str_eq(name, "target_features") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mvp_encode_varu32(mut out: std.bytes.Bytes, v_in: u32) {
+    let v = v_in
+    while true {
+        let b = (v & 0x7fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 { out.push_byte(b | 0x80u8) } else { out.push_byte(b); return }
+    }
+}
+
+priv fn mvp_encode_vars32(mut out: std.bytes.Bytes, v_in: i32) {
+    let v = v_in
+    while true {
+        let b = (mvp_i32_to_u32(v) & 0x7fu64).to_u8()
+        v = mvp_arith_shr_i32(v, 7u64)
+        let sign = (b & 0x40u8) != 0u8
+        if (v == 0i32 && !sign) || (v == -1i32 && sign) { out.push_byte(b); return }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+priv fn mvp_encode_vars64(mut out: std.bytes.Bytes, v_in: i64) {
+    let v = v_in
+    while true {
+        let b = (mvp_i64_to_u64(v) & 0x7fu64).to_u8()
+        v = mvp_arith_shr_i64(v, 7u64)
+        let sign = (b & 0x40u8) != 0u8
+        if (v == 0i64 && !sign) || (v == -1i64 && sign) { out.push_byte(b); return }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+priv fn mvp_push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn mvp_push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    mvp_push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    mvp_push_u32_le(mut out, ((v >> 32u64) & 0xffffffffu64).to_u32())
+}
+
+priv fn mvp_append_bytes(mut dst: std.bytes.Bytes, src: std.bytes.Bytes) {
+    for i in 0u64..src.len() { dst.push_byte(src.byte(i)) }
+}
+
+priv fn mvp_emit_section(mut out: std.bytes.Bytes, sec_id: u8, payload: std.bytes.Bytes) {
+    out.push_byte(sec_id)
+    mvp_encode_varu32(mut out, payload.len().to_u32())
+    mvp_append_bytes(mut out, payload)
+}
+
+priv fn mvp_encode_name(mut out: std.bytes.Bytes, s: str) {
+    mvp_encode_varu32(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn mvp_encode_limits(mut out: std.bytes.Bytes, lim: MemoryLimits) {
+    match lim.max_pages {
+        .Some(mx) => {
+            out.push_byte(0x01u8)
+            mvp_encode_varu32(mut out, lim.min_pages)
+            mvp_encode_varu32(mut out, mx)
+        },
+        .None => {
+            out.push_byte(0x00u8)
+            mvp_encode_varu32(mut out, lim.min_pages)
+        },
+    }
+}
+
+priv fn mvp_push_block_type(mut out: std.bytes.Bytes, bt: BlockType) {
+    match bt {
+        .Empty => out.push_byte(0x40u8),
+        .Value(vt) => out.push_byte(ValType.wire_byte(vt)),
+    }
+}
+
+priv fn mvp_push_memarg(mut out: std.bytes.Bytes, ma: MemArg) {
+    mvp_encode_varu32(mut out, ma.align)
+    mvp_encode_varu32(mut out, ma.offset)
+}
+
+priv fn mvp_encode_core_op(mut out: std.bytes.Bytes, op: Op) {
+    match op {
+        .Unreachable => out.push_byte(OP_UNREACHABLE),
+        .Nop => out.push_byte(OP_NOP),
+        .Block(bt) => { out.push_byte(OP_BLOCK); mvp_push_block_type(mut out, bt) },
+        .Loop(bt) => { out.push_byte(OP_LOOP); mvp_push_block_type(mut out, bt) },
+        .If(bt) => { out.push_byte(OP_IF); mvp_push_block_type(mut out, bt) },
+        .Else => out.push_byte(OP_ELSE),
+        .End => out.push_byte(OP_END),
+        .Br(d) => { out.push_byte(OP_BR); mvp_encode_varu32(mut out, d) },
+        .BrIf(d) => { out.push_byte(OP_BR_IF); mvp_encode_varu32(mut out, d) },
+        .Return => out.push_byte(OP_RETURN),
+        .Call(idx) => { out.push_byte(OP_CALL); mvp_encode_varu32(mut out, idx) },
+        .Drop => out.push_byte(OP_DROP),
+        .Select => out.push_byte(OP_SELECT),
+        .LocalGet(idx) => { out.push_byte(OP_LOCAL_GET); mvp_encode_varu32(mut out, idx) },
+        .LocalSet(idx) => { out.push_byte(OP_LOCAL_SET); mvp_encode_varu32(mut out, idx) },
+        .LocalTee(idx) => { out.push_byte(OP_LOCAL_TEE); mvp_encode_varu32(mut out, idx) },
+        .GlobalGet(idx) => { out.push_byte(OP_GLOBAL_GET); mvp_encode_varu32(mut out, idx) },
+        .GlobalSet(idx) => { out.push_byte(OP_GLOBAL_SET); mvp_encode_varu32(mut out, idx) },
+        .I32Load(ma) => { out.push_byte(OP_I32_LOAD); mvp_push_memarg(mut out, ma) },
+        .I64Load(ma) => { out.push_byte(OP_I64_LOAD); mvp_push_memarg(mut out, ma) },
+        .F32Load(ma) => { out.push_byte(OP_F32_LOAD); mvp_push_memarg(mut out, ma) },
+        .F64Load(ma) => { out.push_byte(OP_F64_LOAD); mvp_push_memarg(mut out, ma) },
+        .I32Load8S(ma) => { out.push_byte(OP_I32_LOAD8_S); mvp_push_memarg(mut out, ma) },
+        .I32Load8U(ma) => { out.push_byte(OP_I32_LOAD8_U); mvp_push_memarg(mut out, ma) },
+        .I32Load16S(ma) => { out.push_byte(OP_I32_LOAD16_S); mvp_push_memarg(mut out, ma) },
+        .I32Load16U(ma) => { out.push_byte(OP_I32_LOAD16_U); mvp_push_memarg(mut out, ma) },
+        .I32Store(ma) => { out.push_byte(OP_I32_STORE); mvp_push_memarg(mut out, ma) },
+        .I64Store(ma) => { out.push_byte(OP_I64_STORE); mvp_push_memarg(mut out, ma) },
+        .F32Store(ma) => { out.push_byte(OP_F32_STORE); mvp_push_memarg(mut out, ma) },
+        .F64Store(ma) => { out.push_byte(OP_F64_STORE); mvp_push_memarg(mut out, ma) },
+        .I32Store8(ma) => { out.push_byte(OP_I32_STORE8); mvp_push_memarg(mut out, ma) },
+        .I32Store16(ma) => { out.push_byte(OP_I32_STORE16); mvp_push_memarg(mut out, ma) },
+        .MemorySize => { out.push_byte(OP_MEMORY_SIZE); out.push_byte(0u8) },
+        .MemoryGrow => { out.push_byte(OP_MEMORY_GROW); out.push_byte(0u8) },
+        .I32Const(v) => { out.push_byte(OP_I32_CONST); mvp_encode_vars32(mut out, v) },
+        .I64Const(v) => { out.push_byte(OP_I64_CONST); mvp_encode_vars64(mut out, v) },
+        .F32Const(v) => { out.push_byte(OP_F32_CONST); mvp_push_u32_le(mut out, v.to_bits()) },
+        .F64Const(v) => { out.push_byte(OP_F64_CONST); mvp_push_u64_le(mut out, v.to_bits()) },
+        .I32Eqz => out.push_byte(OP_I32_EQZ),
+        .I32Eq => out.push_byte(OP_I32_EQ),
+        .I32Ne => out.push_byte(OP_I32_NE),
+        .I32LtS => out.push_byte(OP_I32_LT_S),
+        .I32LtU => out.push_byte(OP_I32_LT_U),
+        .I32GtS => out.push_byte(OP_I32_GT_S),
+        .I32GtU => out.push_byte(OP_I32_GT_U),
+        .I32LeS => out.push_byte(OP_I32_LE_S),
+        .I32LeU => out.push_byte(OP_I32_LE_U),
+        .I32GeS => out.push_byte(OP_I32_GE_S),
+        .I32GeU => out.push_byte(OP_I32_GE_U),
+        .I64Eqz => out.push_byte(OP_I64_EQZ),
+        .I64Eq => out.push_byte(OP_I64_EQ),
+        .I64Ne => out.push_byte(OP_I64_NE),
+        .I64LtS => out.push_byte(OP_I64_LT_S),
+        .I64LtU => out.push_byte(OP_I64_LT_U),
+        .I64GtS => out.push_byte(OP_I64_GT_S),
+        .I64GtU => out.push_byte(OP_I64_GT_U),
+        .I64LeS => out.push_byte(OP_I64_LE_S),
+        .I64LeU => out.push_byte(OP_I64_LE_U),
+        .I64GeS => out.push_byte(OP_I64_GE_S),
+        .I64GeU => out.push_byte(OP_I64_GE_U),
+        .F32Eq => out.push_byte(OP_F32_EQ),
+        .F32Ne => out.push_byte(OP_F32_NE),
+        .F32Lt => out.push_byte(OP_F32_LT),
+        .F32Gt => out.push_byte(OP_F32_GT),
+        .F32Le => out.push_byte(OP_F32_LE),
+        .F32Ge => out.push_byte(OP_F32_GE),
+        .F64Eq => out.push_byte(OP_F64_EQ),
+        .F64Ne => out.push_byte(OP_F64_NE),
+        .F64Lt => out.push_byte(OP_F64_LT),
+        .F64Gt => out.push_byte(OP_F64_GT),
+        .F64Le => out.push_byte(OP_F64_LE),
+        .F64Ge => out.push_byte(OP_F64_GE),
+        .I32Clz => out.push_byte(OP_I32_CLZ),
+        .I32Ctz => out.push_byte(OP_I32_CTZ),
+        .I32Popcnt => out.push_byte(OP_I32_POPCNT),
+        .I32Add => out.push_byte(OP_I32_ADD),
+        .I32Sub => out.push_byte(OP_I32_SUB),
+        .I32Mul => out.push_byte(OP_I32_MUL),
+        .I32DivS => out.push_byte(OP_I32_DIV_S),
+        .I32DivU => out.push_byte(OP_I32_DIV_U),
+        .I32RemS => out.push_byte(OP_I32_REM_S),
+        .I32RemU => out.push_byte(OP_I32_REM_U),
+        .I32And => out.push_byte(OP_I32_AND),
+        .I32Or => out.push_byte(OP_I32_OR),
+        .I32Xor => out.push_byte(OP_I32_XOR),
+        .I32Shl => out.push_byte(OP_I32_SHL),
+        .I32ShrS => out.push_byte(OP_I32_SHR_S),
+        .I32ShrU => out.push_byte(OP_I32_SHR_U),
+        .I32Rotl => out.push_byte(OP_I32_ROTL),
+        .I32Rotr => out.push_byte(OP_I32_ROTR),
+        .I64Clz => out.push_byte(OP_I64_CLZ),
+        .I64Ctz => out.push_byte(OP_I64_CTZ),
+        .I64Popcnt => out.push_byte(OP_I64_POPCNT),
+        .I64Add => out.push_byte(OP_I64_ADD),
+        .I64Sub => out.push_byte(OP_I64_SUB),
+        .I64Mul => out.push_byte(OP_I64_MUL),
+        .I64DivS => out.push_byte(OP_I64_DIV_S),
+        .I64DivU => out.push_byte(OP_I64_DIV_U),
+        .I64RemS => out.push_byte(OP_I64_REM_S),
+        .I64RemU => out.push_byte(OP_I64_REM_U),
+        .I64And => out.push_byte(OP_I64_AND),
+        .I64Or => out.push_byte(OP_I64_OR),
+        .I64Xor => out.push_byte(OP_I64_XOR),
+        .I64Shl => out.push_byte(OP_I64_SHL),
+        .I64ShrS => out.push_byte(OP_I64_SHR_S),
+        .I64ShrU => out.push_byte(OP_I64_SHR_U),
+        .I64Rotl => out.push_byte(OP_I64_ROTL),
+        .I64Rotr => out.push_byte(OP_I64_ROTR),
+        .F32Abs => out.push_byte(OP_F32_ABS),
+        .F32Neg => out.push_byte(OP_F32_NEG),
+        .F32Sqrt => out.push_byte(OP_F32_SQRT),
+        .F32Add => out.push_byte(OP_F32_ADD),
+        .F32Sub => out.push_byte(OP_F32_SUB),
+        .F32Mul => out.push_byte(OP_F32_MUL),
+        .F32Div => out.push_byte(OP_F32_DIV),
+        .F32Min => out.push_byte(OP_F32_MIN),
+        .F32Max => out.push_byte(OP_F32_MAX),
+        .F64Abs => out.push_byte(OP_F64_ABS),
+        .F64Neg => out.push_byte(OP_F64_NEG),
+        .F64Sqrt => out.push_byte(OP_F64_SQRT),
+        .F64Add => out.push_byte(OP_F64_ADD),
+        .F64Sub => out.push_byte(OP_F64_SUB),
+        .F64Mul => out.push_byte(OP_F64_MUL),
+        .F64Div => out.push_byte(OP_F64_DIV),
+        .F64Min => out.push_byte(OP_F64_MIN),
+        .F64Max => out.push_byte(OP_F64_MAX),
+        .I32WrapI64 => out.push_byte(OP_I32_WRAP_I64),
+        .I64ExtendI32S => out.push_byte(OP_I64_EXTEND_I32_S),
+        .I64ExtendI32U => out.push_byte(OP_I64_EXTEND_I32_U),
+        .F32ConvertI32S => out.push_byte(OP_F32_CONVERT_I32_S),
+        .F32DemoteF64 => out.push_byte(OP_F32_DEMOTE_F64),
+        .F64ConvertI32S => out.push_byte(OP_F64_CONVERT_I32_S),
+        .F64PromoteF32 => out.push_byte(OP_F64_PROMOTE_F32),
+    }
+}
+
+/// Encodes an `MvpModule` into canonical binary WebAssembly bytes.
+pub fn encode_mvp_module(m: MvpModule) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(WASM_MAGIC_0)
+    out.push_byte(WASM_MAGIC_1)
+    out.push_byte(WASM_MAGIC_2)
+    out.push_byte(WASM_MAGIC_3)
+    mvp_push_u32_le(mut out, WASM_VERSION)
+
+    if m.types.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.types.len().to_u32())
+        for i in 0u64..m.types.len() {
+            sec.push_byte(0x60u8)
+            mvp_encode_varu32(mut sec, m.types[i].params.len().to_u32())
+            for p in 0u64..m.types[i].params.len() { sec.push_byte(ValType.wire_byte(m.types[i].params[p])) }
+            mvp_encode_varu32(mut sec, m.types[i].results.len().to_u32())
+            for r in 0u64..m.types[i].results.len() { sec.push_byte(ValType.wire_byte(m.types[i].results[r])) }
+        }
+        mvp_emit_section(mut out, SEC_TYPE, sec)
+    }
+    if m.imports.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.imports.len().to_u32())
+        for i in 0u64..m.imports.len() {
+            mvp_encode_name(mut sec, m.imports[i].module_name)
+            mvp_encode_name(mut sec, m.imports[i].field_name)
+            match m.imports[i].desc {
+                .Func(tidx) => { sec.push_byte(0x00u8); mvp_encode_varu32(mut sec, tidx) },
+                .Table(et, lim) => { sec.push_byte(0x01u8); sec.push_byte(et); mvp_encode_limits(mut sec, lim) },
+                .Memory(lim) => { sec.push_byte(0x02u8); mvp_encode_limits(mut sec, lim) },
+                .Global(vt, is_mut) => {
+                    sec.push_byte(0x03u8)
+                    sec.push_byte(ValType.wire_byte(vt))
+                    sec.push_byte(if is_mut { 0x01u8 } else { 0x00u8 })
+                },
+            }
+        }
+        mvp_emit_section(mut out, SEC_IMPORT, sec)
+    }
+    if m.funcs.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.funcs.len().to_u32())
+        for i in 0u64..m.funcs.len() { mvp_encode_varu32(mut sec, m.funcs[i].type_idx) }
+        mvp_emit_section(mut out, SEC_FUNCTION, sec)
+    }
+    if m.tables.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.tables.len().to_u32())
+        for i in 0u64..m.tables.len() {
+            sec.push_byte(m.tables[i].elem_type)
+            mvp_encode_limits(mut sec, m.tables[i].limits)
+        }
+        mvp_emit_section(mut out, SEC_TABLE, sec)
+    }
+    match m.memory {
+        .Some(lim) => {
+            let sec = std.bytes.Bytes.new()
+            mvp_encode_varu32(mut sec, 1u32)
+            mvp_encode_limits(mut sec, lim)
+            mvp_emit_section(mut out, SEC_MEMORY, sec)
+        },
+        .None => {},
+    }
+    if m.globals.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.globals.len().to_u32())
+        for i in 0u64..m.globals.len() {
+            let g = m.globals[i]
+            sec.push_byte(ValType.wire_byte(g.val_type))
+            sec.push_byte(if g.mutable { 0x01u8 } else { 0x00u8 })
+            match g.init_val {
+                .I32(v) => { sec.push_byte(OP_I32_CONST); mvp_encode_vars32(mut sec, v) },
+                .I64(v) => { sec.push_byte(OP_I64_CONST); mvp_encode_vars64(mut sec, v) },
+                .F32(v) => { sec.push_byte(OP_F32_CONST); mvp_push_u32_le(mut sec, v.to_bits()) },
+                .F64(v) => { sec.push_byte(OP_F64_CONST); mvp_push_u64_le(mut sec, v.to_bits()) },
+            }
+            sec.push_byte(OP_END)
+        }
+        mvp_emit_section(mut out, SEC_GLOBAL, sec)
+    }
+    if m.exports.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.exports.len().to_u32())
+        for i in 0u64..m.exports.len() {
+            mvp_encode_name(mut sec, m.exports[i].name)
+            let kb = match m.exports[i].kind {
+                .Func => 0x00u8, .Table => 0x01u8, .Memory => 0x02u8, .Global => 0x03u8,
+            }
+            sec.push_byte(kb)
+            mvp_encode_varu32(mut sec, m.exports[i].index)
+        }
+        mvp_emit_section(mut out, SEC_EXPORT, sec)
+    }
+    match m.start {
+        .Some(sidx) => {
+            let sec = std.bytes.Bytes.new()
+            mvp_encode_varu32(mut sec, sidx)
+            mvp_emit_section(mut out, SEC_START, sec)
+        },
+        .None => {},
+    }
+    if m.elements.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.elements.len().to_u32())
+        for i in 0u64..m.elements.len() {
+            mvp_encode_varu32(mut sec, m.elements[i].table_idx)
+            sec.push_byte(OP_I32_CONST)
+            mvp_encode_vars32(mut sec, m.elements[i].offset)
+            sec.push_byte(OP_END)
+            mvp_encode_varu32(mut sec, m.elements[i].func_indices.len().to_u32())
+            for k in 0u64..m.elements[i].func_indices.len() {
+                mvp_encode_varu32(mut sec, m.elements[i].func_indices[k])
+            }
+        }
+        mvp_emit_section(mut out, SEC_ELEMENT, sec)
+    }
+    if m.funcs.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.funcs.len().to_u32())
+        for i in 0u64..m.funcs.len() {
+            let f = m.funcs[i]
+            let pcount = m.types[f.type_idx.to_u64()].params.len()
+            let body = std.bytes.Bytes.new()
+            let rcounts: Vec<u32> = []
+            let rtypes: Vec<ValType> = []
+            for li in pcount..f.local_types.len() {
+                let vt = f.local_types[li]
+                let rn = rtypes.len()
+                if rn > 0u64 && rtypes[rn - 1u64] == vt {
+                    rcounts[rn - 1u64] = rcounts[rn - 1u64] + 1u32
+                } else {
+                    rcounts.push(1u32)
+                    rtypes.push(vt)
+                }
+            }
+            mvp_encode_varu32(mut body, rcounts.len().to_u32())
+            for r in 0u64..rcounts.len() {
+                mvp_encode_varu32(mut body, rcounts[r])
+                body.push_byte(ValType.wire_byte(rtypes[r]))
+            }
+            for oi in 0u64..f.ops.len() {
+                match f.ops[oi] {
+                    .Core(op) => mvp_encode_core_op(mut body, op),
+                    .CallIndirect(tidx) => {
+                        body.push_byte(MVP_OP_CALL_INDIRECT)
+                        mvp_encode_varu32(mut body, tidx)
+                        body.push_byte(0u8)
+                    },
+                    .BrTable(bt_idx) => {
+                        let bt = f.br_tables[bt_idx.to_u64()]
+                        body.push_byte(MVP_OP_BR_TABLE)
+                        mvp_encode_varu32(mut body, bt.targets.len().to_u32())
+                        for ti in 0u64..bt.targets.len() {
+                            mvp_encode_varu32(mut body, bt.targets[ti])
+                        }
+                        mvp_encode_varu32(mut body, bt.default_target)
+                    },
+                }
+            }
+            body.push_byte(OP_END)
+            mvp_encode_varu32(mut sec, body.len().to_u32())
+            mvp_append_bytes(mut sec, body)
+        }
+        mvp_emit_section(mut out, SEC_CODE, sec)
+    }
+    if m.data.len() > 0u64 {
+        let sec = std.bytes.Bytes.new()
+        mvp_encode_varu32(mut sec, m.data.len().to_u32())
+        for i in 0u64..m.data.len() {
+            mvp_encode_varu32(mut sec, m.data[i].mem_idx)
+            sec.push_byte(OP_I32_CONST)
+            mvp_encode_vars32(mut sec, m.data[i].offset.to_i32())
+            sec.push_byte(OP_END)
+            mvp_encode_varu32(mut sec, m.data[i].bytes.len().to_u32())
+            mvp_append_bytes(mut sec, m.data[i].bytes)
+        }
+        mvp_emit_section(mut out, SEC_DATA, sec)
+    }
+    for i in 0u64..m.customs.len() {
+        mvp_emit_section(mut out, SEC_CUSTOM, m.customs[i].raw_payload)
+    }
+    move out
+}
+
+priv fn mvp_count_instrs(m: MvpModule) -> u64 {
+    let total = 0u64
+    for i in 0u64..m.funcs.len() { total += m.funcs[i].ops.len() }
+    total
+}
+
+priv fn mvp_can_validate_with_fuel_vm(m: MvpModule) -> bool {
+    if m.tables.len() > 0u64 || m.elements.len() > 0u64 { return false }
+    match m.start { .Some(_) => { return false }, .None => {} }
+    for i in 0u64..m.imports.len() {
+        match m.imports[i].desc {
+            .Func(_) => {},
+            _ => { return false },
+        }
+    }
+    for fi in 0u64..m.funcs.len() {
+        for oi in 0u64..m.funcs[fi].ops.len() {
+            match m.funcs[fi].ops[oi] {
+                .Core(_) => {},
+                _ => { return false },
+            }
+        }
+    }
+    true
+}
+
+/// Runs the bounded-iteration Wasm MVP optimization pipeline (folding, peephole, vacuum, local compaction, function DCE).
+pub fn optimize_wasm_mvp(bytes: std.bytes.Bytes, config: OptConfig) -> Result<OptResult, WasmError> {
+    let bytes_before = bytes.len()
+    let m = decode_mvp_module(bytes, config.max_pages)?
+    let instrs_before = mvp_count_instrs(m)
+
+    let folds = 0u64
+    let peepholes = 0u64
+    let vacuumed = 0u64
+    let locals_removed = 0u64
+    let funcs_removed = 0u64
+    let passes_run = 0u32
+    let max_passes = if config.max_passes == 0u32 {
+        1u32
+    } else if config.max_passes > 16u32 {
+        16u32
+    } else {
+        config.max_passes
+    }
+
+    while passes_run < max_passes {
+        passes_run += 1u32
+        let changed = false
+
+        for fi in 0u64..m.funcs.len() {
+            let cur_ops = m.funcs[fi].ops.clone()
+            if config.eliminate_dead_code {
+                let (o1, vr) = mvp_vacuum_ops(cur_ops)
+                cur_ops = move o1
+                if vr > 0u64 { vacuumed += vr; changed = true }
+            }
+            if config.fold_constants {
+                let (o2, fc) = mvp_fold_constants_ops(cur_ops)
+                cur_ops = move o2
+                if fc > 0u64 { folds += fc; changed = true }
+            }
+            if config.remove_nops || config.fold_constants {
+                let (o3, pc) = mvp_peephole_ops(cur_ops, config.remove_nops, config.fold_constants)
+                cur_ops = move o3
+                if pc > 0u64 { peepholes += pc; changed = true }
+            }
+            m.funcs[fi].ops = move cur_ops
+            if config.compact_locals {
+                let pcount = m.types[m.funcs[fi].type_idx.to_u64()].params.len()
+                let lr = mvp_compact_func_locals(mut m.funcs[fi], pcount)
+                if lr > 0u64 { locals_removed += lr; changed = true }
+            }
+        }
+
+        if config.eliminate_dead_code {
+            let fr = dce_functions(mut m)
+            if fr > 0u64 { funcs_removed += fr; changed = true }
+        }
+
+        if !changed { break }
+    }
+
+    if config.dedup_types {
+        let _ = mvp_dedup_types(mut m)
+    }
+
+    let kept_customs: Vec<MvpCustom> = []
+    for i in 0u64..m.customs.len() {
+        if !mvp_should_strip_custom(m.customs[i].name, config) {
+            kept_customs.push(MvpCustom {
+                name: m.customs[i].name.clone(),
+                raw_payload: m.customs[i].raw_payload.clone(),
+            })
+        }
+    }
+    m.customs = move kept_customs
+
+    let can_fuel_validate = mvp_can_validate_with_fuel_vm(m)
+    let instrs_after = mvp_count_instrs(m)
+    let out_bytes = encode_mvp_module(m)
+    let bytes_after = out_bytes.len()
+
+    if config.revalidate {
+        match inspect_wasm_binary(out_bytes) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(WasmError.from_parse_error(e)) },
+        }
+        let _ = decode_mvp_module(out_bytes, config.max_pages)?
+        if can_fuel_validate {
+            match parse_wasm_module(out_bytes, config.max_pages) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(WasmError.from_parse_error(e)) },
+            }
+        }
+    }
+
+    .Ok(OptResult {
+        bytes: move out_bytes,
+        bytes_before: bytes_before,
+        bytes_after: bytes_after,
+        instrs_before: instrs_before,
+        instrs_after: instrs_after,
+        folds: folds,
+        peepholes: peepholes,
+        vacuumed: vacuumed,
+        locals_removed: locals_removed,
+        funcs_removed: funcs_removed,
+        passes_run: passes_run,
+    })
+}
+
+/// Runs `optimize_wasm_mvp` on a raw `[u8]` byte slice.
+pub fn optimize_wasm_mvp_slice(bytes: [u8], config: OptConfig) -> Result<OptResult, WasmError> {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() { buf.push_byte(bytes[i]) }
+    optimize_wasm_mvp(buf, config)
+}
