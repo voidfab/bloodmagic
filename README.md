@@ -115,7 +115,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-44 packages to build on. A core package depends only on other core packages.
+45 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -152,6 +152,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | EQ, compression, limiting and onset detection |
 | [`bm_sound_look`](libs/audio/bm_sound_look/) | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Loudness, true peak and stereo metering |
+| [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Sounds of the ordinary controls: one small object under the hand, and the live mixer that plays it |
 | [`bm_geo`](libs/maps/bm_geo/) | Datums, projections, geoid heights and LAS records |
 | [`bm_geotiff`](libs/maps/bm_geotiff/) | GeoTIFF windows for heights, imagery and change bands |
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Calibrated plans, fixtures and sections |
@@ -217,7 +218,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 413 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 502 libraries and 32 tools.
+The other 412 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 502 libraries and 32 tools.
 <!-- packages:end -->
 
 ## Native examples
