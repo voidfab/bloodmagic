@@ -2,6 +2,8 @@
 
 [Cascade 17](../web_blueprint_studio/?site=campus) · [Pier 09 editor](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [Pier 09 map](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
+[Trace and register your own floor scans](./plan-tracing.md) with a two-storey Blood example, then open the result in Blueprint Studio.
+
 ## Try Blueprint Desk
 
 [Open the Blood editor](../web_blueprint_studio/desk.html) · [St. Croix Island Light](../web_blueprint_studio/desk.html?view=st-croix) · [Measure two elevations](../web_blueprint_studio/desk.html?view=checkpoints) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Building section](../web_blueprint_studio/desk.html?view=section) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
@@ -30,7 +32,7 @@ The native executable also accepts `--blank`, `--guide`, `--project`, `--view`, 
 Choose **File → Try Pump Annex PDF**, follow the [three-sheet example](../web_blueprint_studio/desk.html?view=sheets) or drop an unlocked PDF on the desk. The example downloads on request. Your local drawing stays in the browser or desktop app.
 
 1. Select a thumbnail or use the left and right arrows. Home and End go to the first and last pages. Press **P** or select the page number to jump. A large scan can need an explicit selection before it shows a thumbnail.
-2. Select a point to see a **3×** detail. Move the pointer or drag across the sheet to inspect other features. **I** toggles the loupe. **H** switches between the blueprint treatment and the paper view. The rulers and loupe report output pixels from the top left. They do not indicate a physical scale.
+2. Select a point to see a **3×** detail. Move the pointer or drag across the sheet to inspect other features. The point stays when you change the page, so you can compare the same spot on two sheets. **I** toggles the loupe. **H** switches between the blueprint treatment and the paper view. The rulers and loupe report output pixels from the top left. They do not indicate a physical scale. **Tab** reaches every key, and **Enter** presses it.
 3. Choose the output size. The long edge defaults to 4096 pixels and can reach 8192 pixels within a 24 megapixel limit. Read **Output** for the actual width and height. The thumbnail and loupe use a smaller preview.
 4. Choose **Open this page**, **Add level** or **Replace level** for a single PNG reference. A single-page PDF offers **Open as new drawing**. Calibrate before measuring or exporting.
 5. Choose **Open all** or press **A** for one new drawing with a level per page. Check that title pages, sections and details really belong in the stack. The initial 4 m spacing is provisional. Adjust each elevation and storey height in **Levels**. Press Escape during import to keep your current drawing. If any page fails, you can still open individual pages.
