@@ -56,3 +56,10 @@ A set can contain up to 32 pages. The preflight allows 75,497,472 pixels across 
 Call `bm_plan_exchange.match_csv(drawing,fixed,moving,pairs,lock)?` before applying the fit. The two input level numbers are zero-based. CSV rows carry one-based numbers, the fit or check role, source coordinates, local metres, residuals, statistics and the proposed registration. A check is excluded from fitting. The report leaves the drawing and undo history unchanged.
 
 See the [Blueprint guide](../../../docs/guides/blueprints.md) for size limits, controls and native commands.
+## Carry the evidence into a Blueprint
+
+`TraceBook` combines a source Blueprint v1 document with one review per scanned level. Use `trace_sheet` to start a page, `TraceLedger.put` to bind it to the image and optional reference, then `book.encode()` to save a portable review. `TraceBook.read` accepts JSON or bounded gzip. Each binding checks the image content and dimensions. References must be independent and cannot form chains.
+
+`ledger.scene(source, true)` builds a temporary model that also includes pending suggestions. Use `scene.observation(level, span.stroke)` to retrieve the source mark index, or `scene.plane(level)` for reversible paper-to-building coordinates. Display gaps belong to the camera. `ledger.lift(source)` creates a separate editable drawing from **accepted** geometry only. Keep the review file alongside that drawing to retain rejected marks, original observations and check points.
+
+A similarity fit changes the registration. An affine correction resamples the complete affected page on a copy, including margins. It requires an otherwise empty moving level and a calibrated reference. Other levels sharing the original keep it. Widths and lengths are interpreted in the horizontal plane. Storey heights come from the input project.
