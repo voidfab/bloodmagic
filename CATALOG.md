@@ -1,6 +1,6 @@
 # Package catalog
 
-497 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+502 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -288,7 +288,7 @@
 
 ## Interface
 
-106 packages in `libs/ui`: components, editors, charts and complete workspaces.
+110 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -363,7 +363,7 @@
 | [`bm_timeline`](libs/ui/bm_timeline/) | App | Keyframes, easing curves and clips |
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Core | Animate moving destinations, shared controls, waves and local clocks |
-| [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Experimental | Draw and pick live controls on tilted layers and moving windows |
+| [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Core | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
 | [`bm_scale_motion`](libs/ui/bm_scale_motion/) | App | Continuous navigation from terrain to individual objects |
 | [`bm_threshold`](libs/ui/bm_threshold/) | Experimental | Registered terrain, streets, architecture and door details |
@@ -392,6 +392,7 @@
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
 | [`bm_light_table`](libs/ui/bm_light_table/) | Experimental | Browse drawing sets and inspect aligned images with a magnifier |
+| [`bm_trace_desk`](libs/ui/bm_trace_desk/) | Experimental | Calibrate scans, review assisted tracing and lift accepted marks into a building |
 | [`bm_blueprint_desk`](libs/ui/bm_blueprint_desk/) | Experimental | Edit measured floor plans, orbit an assembly and walk between saved views |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
@@ -400,6 +401,9 @@
 | [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
+| [`bm_cutaway`](libs/ui/bm_cutaway/) | Experimental | Pick and ink moving technical drawings with hidden lines |
+| [`bm_fusion`](libs/ui/bm_fusion/) | Experimental | Compare magnetic confinement and pulsed power with linked schematic instruments |
+| [`bm_mechanisms`](libs/ui/bm_mechanisms/) | Experimental | Animate isometric mechanisms and miniature instruments |
 | [`bm_schematic_view`](libs/ui/bm_schematic_view/) | App | Interactive assembly drawings, motion studies and orbit paths |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
 | [`bm_relief`](libs/ui/bm_relief/) | App | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
@@ -423,7 +427,7 @@
 
 ## Graphics
 
-86 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+87 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -502,6 +506,7 @@
 | --- | --- | --- |
 | [`bm_scene`](libs/gpu/bm_scene/) | Experimental | Raymarching shader prelude and camera |
 | [`bm_scene3d`](libs/gpu/bm_scene3d/) | Core | 3D math, cameras and flight instruments |
+| [`bm_diorama`](libs/gpu/bm_diorama/) | Experimental | Textured 3D rooms with shadow maps, sections and depth picking |
 | [`bm_scene3d_gltf`](libs/gpu/bm_scene3d_gltf/) | Experimental | glTF and GLB scenes |
 | [`bm_camera_rig`](libs/gpu/bm_camera_rig/) | Experimental | Orbit, fly, follow and rail cameras |
 | [`bm_mesh_ops`](libs/gpu/bm_mesh_ops/) | Experimental | Subdivision, smoothing and decimation |
