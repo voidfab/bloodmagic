@@ -47,3 +47,24 @@ For another panorama, first verify verticals with `plumb`. Correct the up vector
 
 - Berlin and Alameda images and calibration adapted from Zip-NeRF by Jonathan T. Barron, Ben Mildenhall, Dor Verbin, Pratul P. Srinivasan and Peter Hedman, released with [SMERF](https://smerf-3d.github.io/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Selections are resized, reoriented and rectified. The drawings, control picks and scale assumptions are part of this example.
 - [Sepulchral Chapel Rotunda](https://polyhaven.com/a/sepulchral_chapel_rotunda) by Andreas Mischok, [Machine Shop 02](https://polyhaven.com/a/machine_shop_02) by Sergej Majboroda and [St. Fagans Interior](https://polyhaven.com/a/st_fagans_interior) by Morgan Evans via Poly Haven, [CC0](https://creativecommons.org/publicdomain/zero/1.0/). The original full spheres are resized and cropped into separate views.
+## Colour plus depth
+
+The sixth study uses J. Sturm and colleagues’ [TUM RGB-D benchmark](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), [Freiburg 3, Long Office Household](https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_long_office_household.tgz). The [benchmark terms](https://cvg.cit.tum.de/data/datasets/rgbd-dataset/download) specify [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). We selected, re-encoded and cropped frames, associated registered depth with interpolated poses and interpreted the furniture as a drawing. The original trajectory and full video are not required for playback.
+
+After extracting, run the following from the repository root. Use the directory containing `rgb.txt`, `depth.txt` and `groundtruth.txt`.
+
+```sh
+office=rgbd_dataset_freiburg3_long_office_household
+blood run interiors.main -- --inspect-rgbd "$office" pairs.csv
+blood run interiors.main -- --depth "$office" 12 first-bench.csv
+blood run interiors.main -- --pack freiburg "$office" freiburg.bmr
+blood run interiors.main -- --contacts freiburg.bmr desk-pairs.png
+```
+
+1. Read the [camera conventions](https://cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats) before fitting. Use the undistorted Freiburg 3 intrinsics. Its centre (320.1, 247.6) in integer-centre coordinates is (320.6, 248.1) in BloodMagic's corner-origin coordinates. Import camera-to-world poses with `Trajectory.tum`. Reject time reversals, translation outside the trajectory and gaps greater than 25 ms.
+2. At the RGB time interpolate the camera centre linearly and the orientation on the rotation group. Accept the closest registered depth within 5 ms. We found 2,480 matched exposures among 2,585 RGB frames. The 16 chosen zero-based indices are in [freiburg.blood](../src/freiburg.blood).
+3. Decode 16-bit depth before any colour conversion. A value of zero is unknown. Divide other values by 5,000 for axial metres and use `RangeImage.pick` to recover the world position. `--depth` exports integer column and row indices, axial distance and XYZ. The centre of cell (0,0) lies at (0.5,0.5).
+4. Use `RangeImage.soundings` and `Bounds.probe` to check planes from both sides. The office recipe samples every sixth cell on each axis and accepts normals with absolute direction cosine at least 0.78. [rgbd_pack.blood](../src/rgbd_pack.blood) gives the six boxes and prints their quartiles on every build. The two worktop medians were 0.715 and 0.705 m in the published world frame. We used 0.710 m. Nearby returns share noise and calibration error. The variation between views is more informative than the raw point count.
+5. Check corners using the colour images separately. We reserve one view per point and report reprojection error at 640 × 480. Depth does not enter that fit. Transparent, black and reflective objects can produce holes. The monitors use colour outlines. The chair bases, hidden frame and lab mascot are illustrative.
+
+For another RGB-D source supply its own lens, units, filenames, orientation, registration and timing limits. Depth along the viewing ray must be converted to optical-axis depth before calling `pick`. Never assume that a depth and colour stream with the same dimensions share the same optical frame.
