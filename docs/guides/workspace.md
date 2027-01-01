@@ -40,6 +40,8 @@ The [Field Signals guide](./signals.md) covers row formats, sampling and clocks.
 
 [Open Monitor Ridge](../web_trail_inspector/?section=4&distance=3000) or [start in plan](../web_trail_inspector/?section=4&distance=3000&view=plan). Trail Survey pairs nine Forest Service trail sections around Mount St. Helens with a USGS elevation grid. The same Blood view runs on desktop and in the browser. It shares a WebAssembly module with the [layer inspector](#embed-a-layer-tree).
 
+On a slow connection the trails come first, as broken lines, and the ground follows from Monitor Ridge outwards. A line becomes solid where its height is known. If part of the ground does not arrive, the rest stays usable and **Try again** fetches it.
+
 1. Select a section in the list, click a line on the map or use **[** and **]**. Drag the profile to move the station. With the chart focused, use the arrow keys for a one percent step or add Shift for ten percent. Home and End go to the limits.
 2. Drag the map to orbit. Shift-drag to pan and scroll to zoom. **P** changes between plan and oblique. **R** resets the camera. The vertical scale control exaggerates relief for inspection. The readout, profile and export keep measured heights.
 3. Press **L** for layers. Use the arrows to select and expand, Space to toggle visibility and plus or minus for opacity. Shift with Up or Down reorders siblings. **Z** and **Y** undo and redo edits.
