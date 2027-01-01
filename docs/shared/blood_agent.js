@@ -169,7 +169,8 @@ export function openAgent({ api, id, canvas, reduced, after }) {
       turn();
       sync();
     }),
-    history: () => decoder.decode(reader(HISTORY)),
+    // With the page as it is now: acts on a person's file are told only while the person allows it.
+    history: () => ask(HISTORY),
   });
   const ready = () => loading ??= openReader().then(r => {
     reader = r;
