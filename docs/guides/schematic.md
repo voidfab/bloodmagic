@@ -2,9 +2,60 @@
 
 [Open Schematic Studio](../web_schematic_studio/) to inspect a moving assembly. [Try the iris](../web_schematic_studio/?mode=2&style=xray&az=44&el=19&spread=.55&part=3) to see how the same mechanism reads in several projections. [Follow Cassini](../web_schematic_studio/?mode=3) to work with a trajectory.
 
-Choose **Play tour** for a guided study. Use Space to pause, the left and right arrows to step, and Escape to restore your drawing. Each subject has its own six stops. On a small screen, open **Tools** for the drawing controls.
+Choose **Play tour** for a guided study. Use Space to pause, the left and right arrows to step, and Escape to restore your drawing. The rover, Cassini, iris and orbit each have six stops. On a small screen, open **Tools** for their drawing controls. The plotter and fusion studies put the controls directly below the drawing.
 
 [Measure the arm](../web_schematic_studio/?mode=0&tour=1) · [Take Cassini apart](../web_schematic_studio/?mode=1&tour=1) · [Follow the blades](../web_schematic_studio/?mode=2&tour=1) · [Cross the ring plane](../web_schematic_studio/?mode=3&tour=1)
+
+## Compare fusion designs
+
+[Watch the 32-second power-up](../web_schematic_studio/?mode=fusion&startup=1&data=1&tour=1) · [Inspect all three at the peak](../web_schematic_studio/?mode=fusion&startup=1&data=1&phase=0.75&run=0)
+
+The tour spends eight seconds with each design, then runs all three together. Watch the field fill each winding, the two pulser banks converge and four sections of the stellarator light in turn. The narrow strip unfolds every coil or module, including those hidden behind the cutaway. The camera and trails depend on the current phase, so reversing or scrubbing produces the same drawing as playing forward.
+
+- **Power up** or **G** starts a single pass. It holds the last frame. Press **Space** to replay, or choose **Cycle** to return to the previous cycle phase.
+- **K** pauses at the peak, 75% of the way through the illustrated start. A shared peak makes the drawings easy to compare. Its timing says nothing about the time to start a real device or whether it achieves ignition.
+- **Q data** or **Q** switches between moving instruments and design values. Choose **Play tour** from the data view to watch all three starts and finish on the comparison table. Escape restores the exact drawing you left. Choose **Export** and **CSV** in the data view for a source URL on each row. Close the data view to export the illustrative traces.
+
+### Read the gain figures
+
+**Q is a ratio. Check the input before comparing two numbers.** These figures describe goals or operating points in published models. They stay fixed when you scrub. None measures electricity delivered to the grid.
+
+| Reference | Q shown | What goes into the ratio |
+| --- | --- | --- |
+| [ITER](https://www.iter.org/faqs) | ≥ 10, plasma goal | 500 MW of fusion power divided by 50 MW of external plasma heating. The [nominal inductive scenario](https://www.iter.org/sites/default/files/education/L06_Tsunematsu.pdf#page=19) gives the magnetic field, current, radii and burn duration. |
+| [Pacific Fusion demonstration system](https://www.pacificfusion.com/technology/demonstration-system) | > 1, facility goal | Fusion yield divided by [energy initially stored in the machine](https://www.pacificfusion.com/resources/validating-the-next-building-block-toward-affordable-fusion-power). The 100+ MJ and 80 MJ design figures imply 1.25+ per shot. The [drive current](https://www.pacificfusion.com/resources/clarity-and-transparency-on-the-path-to-fusion-energy) is for the full system. The pulse duration and peak power describe one [complete module](https://www.pacificfusion.com/technology/pulser-fusion). |
+| [Stellaris, Lion et al., Table 5](https://publikationen.bibliothek.kit.edu/1000179851/172386752#page=10) | A → ∞ and B = 182, modeled plasma gain | Both points give 2700 MW of fusion power. In A the model needs zero external heating during steady burn. The infinity symbol describes that denominator. Start-up still needs power. B uses 14.77 MW of auxiliary heating and exceeds the nominal Sudo density limit. The table reports 182 directly. |
+
+Read paired Stellaris figures in **A, then B** order. The Sudo ratio compares volume-averaged electron density with an empirical density limit. Beta compares plasma pressure with magnetic pressure. The CSV uses seven columns, `machine`, `basis`, `gain`, `input_boundary`, `metric`, `display_value` and `source`. Display values include units and preserve the published precision.
+
+### Explore the drawings
+
+[Open the three drawings](../web_schematic_studio/?mode=fusion) or [play the guided comparison](../web_schematic_studio/?mode=fusion&tour=1). Drag across any machine to rotate all three. Scrub the traces to stop them at the same fraction of the animation. Select a drawing to inspect it, or choose a miniature to go straight to a component.
+
+| Study | Try this | What to watch |
+| --- | --- | --- |
+| [Tokamak](../web_schematic_studio/?mode=tokamak&phase=0.42&focus=6&run=0) | Press Space, open **Solenoid**, then **Field line**. | A current in the plasma and the external coils give the field its twist. The central solenoid helps drive that current. |
+| [Pacific Fusion](../web_schematic_studio/?mode=pacific&member=54&focus=3&phase=0.52&spread=0.85&run=0) | Choose **Pulser banks** and pick a module. Follow **Pulse tubes** to **Compression**. | Many paths converge on one target. Scrub slowly from transit to compression. |
+| [Stellaris](../web_schematic_studio/?mode=stellaris&phase=0.34&focus=5&run=0) | Choose **Live section**, scrub a quarter turn, then open **Shaped coil**. | In a stellarator, shaped external coils supply the twist. The section plane follows the ring through a bean, a crescent and an oval. |
+
+Each trace has its own scale. The first two animations follow illustrative pulses. The third scans a steady field in space. One trip around its ring passes through four field periods. Shared phase lets you compare the geometry and sequence of events. It has no physical time, power or performance interpretation.
+
+The drawings use original parametric geometry. [ITER's magnets](https://www.iter.org/machine/magnets) are the reference for the 18 D-shaped toroidal field coils, six poloidal field coils and central solenoid. [Pacific Fusion's system illustration](https://www.pacificfusion.com/technology/pulser-fusion) shows 156 modules feeding the central chamber. The drawing groups them into two banks of three tiers with 26 positions each. [Proxima Fusion's Stellaris](https://www.proximafusion.com/program/stellaris) and the [published design study](https://publikationen.bibliothek.kit.edu/1000179851/172386752) give the four periods, 48 coils and changing section. The precise paths, internal details, spacing, timing and intensity are illustrative. Use the studies to teach the concepts, never for measurements or engineering calculations.
+
+### Inspect and share a part
+
+- Press **6** for the comparison or **7**, **8**, **9** for the tokamak, Pacific Fusion or Stellaris. Use the arrow keys to turn the view, or drag and pinch. **C** opens the cutaway and **E** separates the layers.
+- Choose a part on the machine or one of the six diagrams. In the first diagram, select a coil or a position in either bank. **Previous** and **Next** step through members when the drawing shows a member number. Otherwise they step through details. The bracket keys do the same. **Done** closes the enlarged diagram.
+- Press **Space** to pause or play. Use **,** and **.** to step, **S** to change speed, **B** to reverse, **L** for paper and **H** to toggle leaders. **Escape** backs out of an inspection. Reduced motion starts still and skips camera transitions.
+- Choose **Export** to copy the stopped view, save a drawing or portrait sheet, export an animation as MP4, or get the traces as CSV. Each trace export has 240 samples per machine. The view link keeps the phase, angle, cutaway, separation and selection.
+
+A link can start with `?mode=fusion` or set `machine=tokamak`, `machine=pacific` or `machine=stellaris`. Add `focus=1` through `6` and a one-based `member` for a particular component. The parameters `phase`, `cut`, `spread` and `zoom` run from zero to one. Use degrees for `az` and `el`. Add `run=0` to open paused, or `tour=1` for the guided view.
+
+## Drive a mechanism
+
+[Start at the harmonic plotter](../web_schematic_studio/?mode=machines), [open the twelve mechanisms](../web_schematic_studio/?mode=machines&plate=index) or [take the tour](../web_schematic_studio/?mode=machines&tour=1). Drag the marker to drive a part by hand. The instrument, movement and numerical reading sample the same pose. Watch the [Geneva drive](../web_schematic_studio/?mode=machines&plate=8&trace=1) dwell between steps, or follow the [transfer arm](../web_schematic_studio/?mode=machines&plate=11&trace=1) from one socket to the next.
+
+**5** returns to the plotter. **I** opens the index or returns to the plotter. Use **Z** to follow the working point and **V** for its trace. On the plotter, choose a feed to see how one axis contributes to the pen path. The plotter CSV records both coordinates in millimetres. A mechanism CSV records the drive, reading and unit.
 
 ## Measure a moving part
 
@@ -103,6 +154,7 @@ The studio renders 30 frames per second of silent video. Rendering time depends 
 | Key | Action |
 | --- | --- |
 | 1 to 4 | Rover, Cassini assembly, iris or orbit |
+| 5 or 6 | Machines or Fusion. Their controls are listed above. |
 | T | Start or pause a guided tour |
 | Space | Play or pause the chosen motion or tour |
 | [ or ] | Previous or next motion |
@@ -174,11 +226,45 @@ if plate.draw(mut board, pane, settings, "mm") {
 
 Use `Assembly.open(bytes, .Obj, .Z)` for a Z-up OBJ. It fails with a `ModelError` on invalid input. For the complete interactive editor use `bm_schematic_view.Studio` as a `bm_surface.Surface`. The host supplies the three fonts first, then the data file requested by `want_files()`. The selected file can change while a request is in flight. `supply` rejects a reply for another subject.
 
+### Reuse an animated drawing
+
+For the smallest control, pair a [mechanism](../api/bm_mechanisms.html) with its instrument. Both take the same `Drive`. Here `canvas` is a [Folio canvas](../api/bm_folio.html) and `t` is the number of turns. Use `Figure.handle` and `Figure.drag` to drive the same pose from the pointer.
+
+```blood
+let part = bm_mechanisms.Figure.Geneva
+let sample = bm_mechanisms.cycle(t)
+let view = bm_mechanisms.View {}
+part.draw(mut canvas, bm_folio.rect(0.0, 0.0, 360.0, 240.0), sample, view)
+part.instrument(mut canvas, bm_folio.rect(210.0, 245.0, 140.0, 48.0), sample)
+```
+
+Keep one [fusion plate](../api/bm_fusion.html) per viewport between frames. `Plate.draw` reuses the solid surfaces while the phase changes. `Plate.sheet` adds the figures and traces. `Comparison.draw` draws all three. For a standalone instrument, pass the same view and phase to `Instrument.draw`. Blood indices for instruments and members start at zero. A view's `focus` uses zero for no selection and one through six for the diagrams.
+
+```blood
+let view = bm_fusion.Machine.Stellarator.home()
+let box = bm_folio.rect(0.0, 0.0, 640.0, 480.0)
+if !plate.draw(mut canvas, box, view, t) { return }
+let section = view.machine.instrument(4)
+section.draw(mut canvas, bm_folio.rect(650.0, 0.0, 180.0, 136.0), view, t)
+```
+
+Create `plate` once with `bm_fusion.Plate.new()`. A pointer press inside `box` can use `view.select(plate.pick(point))`. Keep that returned view for subsequent frames. For the complete sheet, `Sheet.new` and `Layout.new` expose the same rectangles used to draw and scrub it.
+
+For the moving camera, pass `view.machine.runup(t)` to `Plate.power_study`. For a locked camera, use `view.startup = true` with `Plate.draw` or `Plate.sheet`. Call `view.power_strip(mut canvas, strip, t)` to put the winding or module strip in its own rectangle. Use `view.data = true` with `Plate.sheet` or `Comparison.draw` for the design table. Obtain a row from `Machine.datum` and its reference from `Machine.source`. Use `Design.boundary` to distinguish powers from energies.
+
+For your own geometry, start a [cutaway board](../api/bm_cutaway.html) with `begin`, project the solids and edges with a `View`, then call `fit` and `finish`. Use the view returned by `fit` for moving overlays. The board tests them against the same depth buffer used for picking. Reserve part ID zero for the background. `Trim.centered` lets a contour open from its seam without moving the other vertices. The optional contact shading in `finish` is calculated once for a stationary plate. Use `Board.illuminate` on a fresh copy of that plate for each frame. It lights visible faces and preserves the pick surface. The underlying `Raster.visibility` stores two floats per pixel, depth and face index. The board resolves the index to the selected part.
+
 ## Run on the desktop
 
 From the repository root, open a drawing or export a file without opening a window.
 
 ```sh
+blood run schematic_desk.main -- --query '?mode=fusion' --tour
+blood run schematic_desk.main -- --query '?mode=fusion&startup=1&data=1' --tour
+blood run schematic_desk.main -- --query '?mode=fusion&data=1&run=0' --table design.csv
+blood run schematic_desk.main -- --query '?mode=stellaris&focus=5&run=0' --screen section.png
+blood run schematic_desk.main -- --query '?mode=fusion' --width 1920 --height 1080 --tour-mp4 fusion.mp4
+blood run schematic_desk.main -- --query '?mode=machines&plate=8&run=0' --table geneva.csv
 blood run schematic_desk.main -- --query '?mode=2&spread=.55' --tour
 blood run schematic_desk.main -- --query '?mode=3&pass=12' --sheet crossings.png
 blood run schematic_desk.main -- --query '?mode=3' --width 1920 --height 1080 --tour-mp4 finale.mp4
@@ -191,6 +277,41 @@ Use `--tour-mp4` to record **Play tour** with its captions, controls and instrum
 
 `--profile` prints one row per interaction with elapsed nanoseconds, allocation traffic, buffer copies, peak process memory and a checksum of the frame. It excludes file reads and window presentation. Peak process memory includes earlier allocations. The allocation counter measures traffic during the action.
 
+For Machines and Fusion, `--profile` samples a fixed camera and `--profile-turn` turns it three degrees per frame. Both play 240 ticks at 60 Hz and check that a stopped view skips 60 paints. Use `--profile-tour` for one guided study at 30 Hz. It includes the moving camera and captions and leaves out the video encoder.
+
+### Render without the Studio
+
+Run the standalone examples from the repository root so they can find the fonts. The comparison is 1920 × 1080, single machines are 1840 × 1196 and `--portrait` is 1120 × 1600. The mechanism grid is 1600 × 1040.
+
+```sh
+blood run fusion.main -- --compare fusion.png
+blood run fusion.main -- --startup --data --uhd --phase 0.75 peak.png
+blood run fusion.main -- --study --stellaris --uhd --phase 0.72 winding.png
+blood run fusion.main -- --pacific --member 54 --focus 3 --phase 0.52 --spread 0.85 tubes.png
+blood run fusion.main -- --stellaris --paper --portrait --phase 0.46 section.png
+blood run mechanisms.main -- mechanisms.png
+```
+
+For a silent ten-second loop at 60 fps, build once and stream raw RGBA pixels to FFmpeg. Add `--turn` for a moving camera with an exploded view. The final frame leads directly into the first.
+
+```sh
+blood build fusion.main --release -o ./fusion
+./fusion --compare --frames 600 | ffmpeg -f rawvideo -pix_fmt rgba -s:v 1920x1080 -framerate 60 -i pipe:0 -c:v libx264 -pix_fmt yuv420p -movflags +faststart fusion.mp4
+```
+
+### Make the power-up film
+
+The offline drawing and Studio tour use the same camera paths. Use `--study --tokamak`, `--study --pacific` or `--study --stellaris` for one start. Use `--sequence` for the three starts followed by a comparison. Add `--data` to finish with the design table. For a 32-second film at 60 fps, render 1,920 frames. Peaks land at 6, 14, 22 and 30 seconds.
+
+```sh
+./fusion --sound sequence.wav
+./fusion --sequence --data --uhd --smooth --frames 1920 | ffmpeg -f rawvideo -pix_fmt rgba -s:v 3840x2160 -framerate 60 -i pipe:0 -i sequence.wav -vf 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p' -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:v libx264 -crf 15 -c:a aac -b:a 320k -movflags +faststart power-up.mp4
+```
+
+`--smooth` draws each frame four times on a rotated subpixel grid. The [cutaway library](../api/bm_cutaway.html) combines the samples in linear light. The camera moves for one third of a frame, while labels, instruments and pulses stay on the exact cue. A still uses all four positions at the same instant. At 4K the extra buffer takes about 47.5 MiB. Omit `--smooth` for a quick pass. The interactive Studio draws once per update.
+
+`--sound` generates a separate 48 kHz stereo WAV using [synthesis](../api/bm_synth_dsp.html), [reverb](../api/bm_audio_reverb.html) and [PCM encoding](../api/bm_audio_codec_pcm.html). The effects are original sound design. Skip the first command and omit `-i sequence.wav`, `-c:a aac` and `-b:a 320k` for a silent film. Omit `--uhd` and change the frame size to `1920x1080` for HD.
+
 ## Rebuild the examples
 
 The public studio uses checked-in, compressed data. No API credentials or browser-side data service is required. From the repository root, run the geometry build and focused checks with Blood 0.0.26.
@@ -198,6 +319,7 @@ The public studio uses checked-in, compressed data. No API credentials or browse
 ```sh
 blood run bm_wasm_build.main -- schematic_surface
 blood test bm_schematic bm_schematic_view schematic_studio bm_mp4_isobmff --timeout 180
+blood test bm_cutaway bm_mechanisms bm_fusion --timeout 180
 blood run schematic_desk.main -- --query '?mode=2' --smoke
 ```
 
