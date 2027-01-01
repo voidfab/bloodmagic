@@ -310,6 +310,10 @@ The offline drawing and Studio tour use the same camera paths. Use `--study --to
 
 `--smooth` draws each frame four times on a rotated subpixel grid. The [cutaway library](../api/bm_cutaway.html) combines the samples in linear light. The camera moves for one third of a frame, while labels, instruments and pulses stay on the exact cue. A still uses all four positions at the same instant. At 4K the extra buffer takes about 47.5 MiB. Omit `--smooth` for a quick pass. The interactive Studio draws once per update.
 
+During a start, the camera settles before the brightest plasma and holds still while the pulser banks discharge. The small particle trails can accelerate independently of the broad glow. This keeps the moving detail visible while reducing flicker across the parallel lines.
+
+To check an encoded film, run `blood run bm_capture.main -- --read power-up.mp4`. Check each size you plan to distribute. A coil can cover several bright pixels at 4K and only a fraction of a pixel after resizing. For stills, use the [peak comparison](../web_schematic_studio/?mode=fusion&startup=1&phase=0.75&run=0&data=1) or choose **K** in the studio.
+
 `--sound` generates a separate 48 kHz stereo WAV using [synthesis](../api/bm_synth_dsp.html), [reverb](../api/bm_audio_reverb.html) and [PCM encoding](../api/bm_audio_codec_pcm.html). The effects are original sound design. Skip the first command and omit `-i sequence.wav`, `-c:a aac` and `-b:a 320k` for a silent film. Omit `--uhd` and change the frame size to `1920x1080` for HD.
 
 ## Rebuild the examples
