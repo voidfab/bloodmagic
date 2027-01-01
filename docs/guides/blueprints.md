@@ -2,6 +2,8 @@
 
 [Cascade 17](../web_blueprint_studio/?site=campus) · [Pier 09 editor](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [Pier 09 map](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
+[Trace and register your own floor scans](./plan-tracing.md) with a two-storey Blood example, then open the result in Blueprint Studio.
+
 ## Try Blueprint Desk
 
 [Open the Blood editor](../web_blueprint_studio/desk.html) · [St. Croix Island Light](../web_blueprint_studio/desk.html?view=st-croix) · [Measure two elevations](../web_blueprint_studio/desk.html?view=checkpoints) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Building section](../web_blueprint_studio/desk.html?view=section) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
