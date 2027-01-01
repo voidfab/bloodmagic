@@ -1,4 +1,18 @@
-# Two registered scans
+# Plan tracing
+
+[Rebuild the two paper studies](recipes/README.md) from the original scans or run the audits directly.
+
+```sh
+blood run plan_trace.main -- --audit docs/web_blueprint_studio/samples/st-croix.trace.json.gz
+blood run plan_trace.main -- --audit docs/web_blueprint_studio/samples/independence-hall.trace.json.gz
+blood run blueprint_desk.main -- --query '?view=trace&tour=1'
+```
+
+The audit makes a temporary copy, generates candidates, tests lifting them all and reopens the drawing. It leaves the on-disk evidence and decisions intact. Use the desk to review marks before exporting a real project.
+
+For a quick preview from a scan use `--rules scan.png output.png left top width height min-length min-weight threshold pixels-per-metre`. The first six measurements are whole pixels. The threshold ranges from 0 to 255.
+
+## Two registered scans
 
 Run from the BloodMagic root with Blood 0.0.26.
 
