@@ -1073,6 +1073,26 @@ fn send(mut desk:bm_motion_desk.Desk) {
 }`
   },
   {
+    id: "dead_air",
+    cmdId: 101,
+    name: "Dead Air",
+    primitive: "bm_diorama + bm_surface",
+    wasmSize: "1,045 KB",
+    wasmBytes: "1,070,167 B",
+    summary: "Interactive horror · Live cutaway",
+    metrics: [["Cameras", "02"], ["Endings", "02"]],
+    wgslLines: "Software 3D · Stereo",
+    href: "./web_dead_air/",
+    tagline: "A tape starts playing in a condemned rowhouse. Orbit the cutaway or walk inside and follow the signal upstairs.",
+    guarantees: "One scene · Take over the tour · Sound starts muted",
+    code: `fn pick(stage:bm_diorama.Stage, eye:bm_diorama.Camera,
+        x:u64, y:u64) -> Option<bm_diorama.Hit> {
+    let frame=bm_diorama.Frame.new(960,600)?
+    frame.view(stage,eye)
+    frame.hit(stage,x,y)
+}`
+  },
+  {
     id: "sacred_geometry",
     cmdId: 96,
     name: "Sacred Geometry",

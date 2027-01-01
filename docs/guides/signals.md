@@ -63,7 +63,7 @@ Embed the [Tower Road gauge](../web_signals_studio/gauge.html?ray=1701814378377)
 ## Follow one storm
 
 1. Open **Radar** and choose **Tower Road**. The plan shows a sweep from NOAA's KRTX radar on 5 December 2023. North is up. The rings are 25 km apart. The orange line cuts through the radar and the probe.
-2. Drag to rotate the section and change ground range. In the plan, use Left and Right to change bearing and Up and Down to change range. Choose a tilt or select a beam in the section. On the section, Left and Right change range and Up and Down step through tilts.
+2. Drag to rotate the section and change ground range. In the plan, use Left and Right to change bearing and Up and Down to change range. Choose a tilt or select a beam in the section. After you choose another tilt, an arm goes round from the chosen bearing. The new sweep stands behind it and the old one ahead of it. On the section, Left and Right change range and Up and Down step through tilts.
 3. The right half of the section follows the selected bearing. The left half looks the opposite way. Read the height of each beam centre above the antenna. The display stops at 12 km. Selecting a location uses the nearest measured ray and range gate. The number beside **Reflectivity** is its value in dBZ.
 4. Choose **3D** to see the returns in space. Drag or use the arrow keys to orbit. Scroll or use the plus and minus keys to zoom. **Z** exaggerates height, **Cut** removes the near side and the slider sets the minimum reflectivity drawn. **Reset** restores the camera, floor and cut. The section and exports of measured data retain the weaker returns. Both views work without WebGL.
 5. Choose **Nearest to ray** to move the gauge cursor. The low ray through Tower Road was measured at 22:12:58.377 UTC. The nearest 15-minute sample is 22:15 UTC. These are independent observations. The orange **RAY** line and the channel cursor can move separately.
@@ -96,6 +96,26 @@ Other stations show a **Signal matrix**. Within each channel, read left to right
 **Ray to peak** uses the reading nearest the selected radar ray and the first maximum of the active channel in the whole recording. The two limits appear in chronological order. This shortcut needs a paired scan, a finite reading within half a sample interval and a peak at a different time. At Tower Road, discharge rose from 13,700 to 20,500 ft³/s over 16 h 45 min. The two instruments have independent clocks. Comparing their times alone cannot establish a cause.
 
 The clock combines the timestamps from every channel. At an exact endpoint **Missing** means a row has no value and **No record** means that channel has no row. Either leaves the change blank with a dash. Zero is a reading. **Breaks** counts interruptions between finite measurements. The comparison never fills gaps.
+
+## Let an agent work the page
+
+An agent reads every control of the console and works it the way a key or a finger does, with the same movement.
+
+```js
+const page = document.querySelector("canvas").bloodAgent;
+await page.read();                          // every control, one on a line
+await page.act("select beam 5");            // the radar arm turns to the next beam
+await page.act("choose page Channels");
+await page.act("slider time 1701839700");   // seconds since 1970
+```
+
+The charts `radar`, `ray` and `channel-1` onwards, and the table `interval`, give their readings as rows. A
+reading that is absent says `Missing`, a gate without an echo says `No return`, and breaks in a trace are listed.
+Choose a row by its key to go there.
+
+A person always goes first. While a finger is on the page or a panel is open, an agent can read but not act.
+**Hold agents** in the strip stops all of them, and Tab reaches it after the last control. Opening and saving
+files stays with the person, and an agent has to ask before it replaces a recording that the person opened.
 
 ## Read a public station
 
