@@ -56,7 +56,7 @@ The full pair has 732,954 m² in common and about 27.78 million m³ of net gain.
 
 ## Measure elevation change
 
-The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Orange marks a rise from A to B, blue a fall. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
+The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Pale ground rose from A to B, blue ground fell. A change of date passes over the ground as a front: on one side stand the old dates, on the other the new ones. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
 
 Each cell splits on its southwest–northeast diagonal. A triangle contributes only if all three vertices have heights on both dates. The calculation clips partially changed triangles at the threshold and integrates gain and loss separately. Common area means horizontal area. Two dates with no shared triangles have no net volume. The probe can still report two valid heights at an isolated point.
 
