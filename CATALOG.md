@@ -1,6 +1,6 @@
 # Package catalog
 
-500 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+501 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -426,7 +426,7 @@
 
 ## Graphics
 
-86 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+87 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -505,6 +505,7 @@
 | --- | --- | --- |
 | [`bm_scene`](libs/gpu/bm_scene/) | Experimental | Raymarching shader prelude and camera |
 | [`bm_scene3d`](libs/gpu/bm_scene3d/) | Core | 3D math, cameras and flight instruments |
+| [`bm_diorama`](libs/gpu/bm_diorama/) | Experimental | Textured 3D rooms with shadow maps, sections and depth picking |
 | [`bm_scene3d_gltf`](libs/gpu/bm_scene3d_gltf/) | Experimental | glTF and GLB scenes |
 | [`bm_camera_rig`](libs/gpu/bm_camera_rig/) | Experimental | Orbit, fly, follow and rail cameras |
 | [`bm_mesh_ops`](libs/gpu/bm_mesh_ops/) | Experimental | Subdivision, smoothing and decimation |
