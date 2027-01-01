@@ -575,7 +575,7 @@
 | [`bm_drone`](libs/audio/bm_drone/) | Experimental | Dark ambient soundscapes |
 | [`bm_voice_fx`](libs/audio/bm_voice_fx/) | Experimental | Formants, intercoms, tape and Morse |
 | [`bm_made_voice`](libs/audio/bm_made_voice/) | Experimental | A synthetic voice that reads digits |
-| [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Experimental | Sounds of the ordinary controls: one small object under the hand, and the live mixer that plays it |
+| [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Core | Sounds of the ordinary controls: one small object under the hand, and the live mixer that plays it |
 
 ## Instruments
 
