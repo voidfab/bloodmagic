@@ -1,6 +1,6 @@
 # Package catalog
 
-496 libraries and 31 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+497 libraries and 31 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -598,7 +598,7 @@
 
 ## Maps
 
-35 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+36 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -618,6 +618,7 @@
 | [`bm_map_city`](libs/maps/bm_map_city/) | App | Building footprints and city views |
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Core | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Core | Registered drawings, storeys and equipment |
+| [`bm_plan_trace`](libs/maps/bm_plan_trace/) | Experimental | Trace and check linework on calibrated scans |
 | [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Experimental | Trace and calibrate floor plans, place devices and undo edits |
 | [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read PDF, DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
