@@ -15,11 +15,11 @@ const px = (v) => Math.round(v) + 0.5;
 
 export const CINEMA_LUTS = [
   { id: "rec709", name: "Rec.709 Neutral", short: "REC.709", contrast: 1.04, sat: 1.00, warm: 0.0, shadowTint: [0, 0, 0], hiTint: [0, 0, 0], mono: false },
-  { id: "kodak2383", name: "Kodak 2383 Print", short: "2383 D65", contrast: 1.16, sat: 1.06, warm: 0.04, shadowTint: [-0.03, 0.01, 0.04], hiTint: [0.05, 0.02, -0.03], mono: false },
-  { id: "fuji3513", name: "Fuji 3513DI", short: "3513 DI", contrast: 1.12, sat: 0.96, warm: -0.01, shadowTint: [-0.02, 0.03, 0.02], hiTint: [0.02, 0.01, -0.02], mono: false },
+  { id: "warm_print", name: "Warm Print", short: "WARM D65", contrast: 1.16, sat: 1.06, warm: 0.04, shadowTint: [-0.03, 0.01, 0.04], hiTint: [0.05, 0.02, -0.03], mono: false },
+  { id: "cool_print", name: "Cool Print DI", short: "COOL DI", contrast: 1.12, sat: 0.96, warm: -0.01, shadowTint: [-0.02, 0.03, 0.02], hiTint: [0.02, 0.01, -0.02], mono: false },
   { id: "bleach", name: "Bleach Bypass", short: "BLEACH", contrast: 1.30, sat: 0.52, warm: -0.02, shadowTint: [-0.02, -0.01, 0.02], hiTint: [0.03, 0.02, 0.0], mono: false },
   { id: "teal_orange", name: "Teal & Orange DI", short: "TEAL/ORG", contrast: 1.16, sat: 1.12, warm: 0.05, shadowTint: [-0.05, 0.02, 0.06], hiTint: [0.06, 0.01, -0.04], mono: false },
-  { id: "noir", name: "Double-X Noir B&W", short: "5222 B&W", contrast: 1.28, sat: 0.0, warm: 0.0, shadowTint: [0, 0, 0], hiTint: [0.01, 0.01, 0.0], mono: true },
+  { id: "noir", name: "Noir B&W", short: "NOIR B&W", contrast: 1.28, sat: 0.0, warm: 0.0, shadowTint: [0, 0, 0], hiTint: [0.01, 0.01, 0.0], mono: true },
 ];
 
 export const ASPECT_GUIDES = [
@@ -401,7 +401,7 @@ export function drawCinemaMonitor(ctx, w, h, opts) {
     wipeX = 0.48,
     guidesEnabled = true,
     aspectId = "2.39:1",
-    lutShort = "2383 D65",
+    lutShort = "WARM D65",
     springs = null,
     captions = null,
     render = null,
