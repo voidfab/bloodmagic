@@ -47,6 +47,7 @@ For another panorama, first verify verticals with `plumb`. Correct the up vector
 
 - Berlin and Alameda images and calibration adapted from Zip-NeRF by Jonathan T. Barron, Ben Mildenhall, Dor Verbin, Pratul P. Srinivasan and Peter Hedman, released with [SMERF](https://smerf-3d.github.io/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Selections are resized, reoriented and rectified. The drawings, control picks and scale assumptions are part of this example.
 - [Sepulchral Chapel Rotunda](https://polyhaven.com/a/sepulchral_chapel_rotunda) by Andreas Mischok, [Machine Shop 02](https://polyhaven.com/a/machine_shop_02) by Sergej Majboroda and [St. Fagans Interior](https://polyhaven.com/a/st_fagans_interior) by Morgan Evans via Poly Haven, [CC0](https://creativecommons.org/publicdomain/zero/1.0/). The original full spheres are resized and cropped into separate views.
+
 ## Colour plus depth
 
 The sixth study uses J. Sturm and colleagues’ [TUM RGB-D benchmark](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), [Freiburg 3, Long Office Household](https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_long_office_household.tgz). The [benchmark terms](https://cvg.cit.tum.de/data/datasets/rgbd-dataset/download) specify [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). We selected, re-encoded and cropped frames, associated registered depth with interpolated poses and interpreted the furniture as a drawing. The original trajectory and full video are not required for playback.
