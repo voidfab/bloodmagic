@@ -56,7 +56,7 @@ The full pair has 732,954 m² in common and about 27.78 million m³ of net gain.
 
 ## Measure elevation change
 
-The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Pale ground rose from A to B, blue ground fell. A change of date passes over the ground as a front: on one side stand the old dates, on the other the new ones. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
+The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Ground in the warm colours of young rock rose from A to B, darker blue ground fell. A change of date passes over the ground as a front: on one side stand the old dates, on the other the new ones. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
 
 Each cell splits on its southwest–northeast diagonal. A triangle contributes only if all three vertices have heights on both dates. The calculation clips partially changed triangles at the threshold and integrates gain and loss separately. Common area means horizontal area. Two dates with no shared triangles have no net volume. The probe can still report two valid heights at an isolated point.
 
@@ -72,7 +72,7 @@ The [seven 2024 scenes](../web_history_studio/?mode=1) use [Sentinel-2 Level-2A 
 
 **RGB** applies one fixed display curve to the 10 m red, green and blue bands. The change value is the root mean square of the three channel differences on a 0–255 display scale. Lighting, atmosphere and season can all change this number. The profile and the timeline show displayed luma.
 
-**Snow** compares [scene classification](https://custom-scripts.sentinel-hub.com/custom-scripts/sentinel-2/scene-classification/) class 11, snow or ice. A 20 m class label applies to four 10 m centres. Fractions use centres retained on both dates. White indicates class gain, blue indicates loss, and dark grey-blue indicates snow or ice on both dates. Hatching marks gaps. Strips below the profile show class 11 at A and B. White ticks on the timeline mark that class at the probe.
+**Snow** compares [scene classification](https://custom-scripts.sentinel-hub.com/custom-scripts/sentinel-2/scene-classification/) class 11, snow or ice. A 20 m class label applies to four 10 m centres. Fractions use centres retained on both dates. Orange indicates class loss, blue indicates gain, and light grey indicates snow or ice on both dates. Hatching marks gaps. Strips below the profile show class 11 at A and B. White ticks on the timeline mark that class at the probe.
 
 The default mask keeps classes 4, 5, 6 and 11. Turn off **Strict mask** to include 2 and 7 too. Both settings exclude cloud, cloud shadow, cirrus, defective and missing data. Compare [strict](../web_history_studio/?mode=1&band=snow&view=change&a=2024-06-25&b=2024-11-07&mask=strict) and [standard](../web_history_studio/?mode=1&band=snow&view=change&a=2024-06-25&b=2024-11-07&mask=standard) on 25 June and 7 November. Class loss changes from 1,075 of 499,992 paired centres to 31,314 of 589,804. Check shadow coverage before interpreting any apparent retreat.
 
@@ -98,7 +98,7 @@ For another site, paste the public `visual` asset links ending in `TCI.tif` from
 
 ## Compare plan revisions
 
-[Cascade 17](../web_history_studio/?mode=2&view=change&separate=1) is a fictional six-level station with 256 placements. All ten construction dates are illustrative. Choose **Plan** for one level, or use **Display** to separate the floors in 3D. Select a floor bar or equipment tag. Bright lines appear at B and dashed blue lines disappear. A later date builds from the ground up, and an earlier one takes down from the top. A revised placement may occupy two positions. Click either marker to inspect that version.
+[Cascade 17](../web_history_studio/?mode=2&view=change&separate=1) is a fictional six-level station with 256 placements. All ten construction dates are illustrative. Choose **Plan** for one level, or use **Display** to separate the floors in 3D. Select a floor bar or equipment tag. Orange lines appear at B and dashed blue lines disappear. A later date builds from the ground up, and an earlier one takes down from the top. A revised placement may occupy two positions. Click either marker to inspect that version.
 
 To try your own comparison, save two or more calibrated [Blueprint Studio projects](blueprints.md#export-and-reopen) as `.blueprint.json`. Open up to 32 together, with a combined size up to 96 MiB. Check their dates, origin, axes and level names. Every traced layer counts even when hidden in the editor. Raster underlays, text labels and external routes are omitted. The comparison uses registered project metres.
 
