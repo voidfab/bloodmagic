@@ -2,7 +2,7 @@
 
 [Cascade 17](../web_blueprint_studio/?site=campus) · [Pier 09 editor](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [Pier 09 map](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
-[Trace and register your own floor scans](./plan-tracing.md) with a two-storey Blood example, then open the result in Blueprint Studio.
+Use [assisted tracing](./plan-tracing.md) on a PDF or scan. Try [St. Croix](../web_blueprint_studio/desk.html?view=trace) or [Independence Hall](../web_blueprint_studio/desk.html?view=hall) to check wall proposals against the original drawings before lifting the accepted marks.
 
 ## Try Blueprint Desk
 
