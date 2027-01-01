@@ -52,6 +52,16 @@ The television is a third view into the set. A seven-second ring buffer keeps th
 
 The [channel](https://github.com/voidfab/bloodmagic/blob/main/examples/dead_air_scene/src/channel.blood) draws before adding the television face, so the glass never samples itself. It adds scan lines, stamps the transport state and replaces a 128-pixel tile with `Atlas.update`. That refreshes the smaller texture levels as well. Look closely at the other displays. Their traces come from the signal driving the music, including when the output is muted.
 
+## Keep the beat through a camera change
+
+An interior camera change can draw three views at once. The room dissolves into the walk while the small live view keeps playing. A slow frame can outlast a block of audio.
+
+When you enable sound, the shared browser loader tries to start an AudioWorklet. A second instance of the same Blood module runs just the [stereo mixer](https://github.com/voidfab/bloodmagic/blob/main/examples/dead_air_scene/src/sound.blood). It needs no copy of the house, textures or fonts. The [drawing side](https://github.com/voidfab/bloodmagic/blob/main/examples/dead_air_scene/src/listening.blood) sends a 64-byte message with the tape position, chapter, footsteps, doors and the room as heard from the walker.
+
+Between messages the [speaker](https://github.com/voidfab/bloodmagic/blob/main/examples/dead_air_scene/src/speaker.blood) keeps playing at 48 kHz. It remembers the echo and the beat through a pause. Rewinding clears the delay lines in place. If the audio thread cannot start or stops, the browser switches to scheduled blocks from the same mixer. Native playback and offline export also use that mixer.
+
+For a quick check, start the tour, turn on sound with **M** and switch cameras in the middle of the climb. Open and close the controls with **H**. The beat should pause with the controls and resume on the same phrase. Press **R** to return to the street.
+
 ## Make a different scene
 
 Start with the [short rendering example](https://github.com/voidfab/bloodmagic/tree/main/libs/gpu/bm_diorama#readme). Give related surfaces a section bit and a stable part number. Keep one frame per camera. Animate in world coordinates between frames and keep the stage unchanged while drawing and picking. If an object should disappear from one camera only, change the camera mask.
