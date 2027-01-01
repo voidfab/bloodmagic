@@ -23,6 +23,23 @@ In [Survey History](../web_history_studio/), choose **Play tour** or press **T**
 
 The browser draws the same Blood view as the desktop application. The shared [browser loader](../shared/blood_surface.js) transfers input, presents the pixels and handles file and network requests. It loads only the selected dataset. The local panel starts without any example data.
 
+## Let an agent work the page
+
+An agent reads every control of the study and works it the way a key or a finger does, with the same movement. The front passes over the ground, the building grows from its foot, and a view turns to its new place.
+
+```js
+const page = document.querySelector("canvas").bloodAgent;
+await page.read();                           // every control, one on a line
+await page.act("choose later 2005-06-15");   // the front sets off over the ground
+await page.act("slider yaw 60");             // degrees
+await page.act("choose study Station");
+await page.act("choose equipment CAM-202");
+```
+
+The charts `sample` and `row` and the table `totals` give the readings of a survey, `stages` and `equipment` those of a building. Columns, rows and dates are counted from one. A place without a measurement says `No reading`, and it has no change.
+
+A person always goes first. A finger on the page stops a turn where it is, and while it stays there or a panel is open, an agent can read but not act. **Hold agents** in the strip stops all of them, and Tab reaches it after the last control. Opening and saving files stays with the person, and an agent has to ask before it closes surveys that the person opened.
+
 ## Run the desktop studio
 
 The [History studio](../api/bm_history_studio.html) owns the file selection, menus and exports. [History view](../api/bm_history_view.html) supplies the workbenches, so a standalone application can put them in a different layout. Run these commands at the repository root.
@@ -56,7 +73,7 @@ The full pair has 732,954 m² in common and about 27.78 million m³ of net gain.
 
 ## Measure elevation change
 
-The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Orange marks a rise from A to B, blue a fall. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
+The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Ground in the warm colours of young rock rose from A to B, darker blue ground fell. A change of date passes over the ground as a front: on one side stand the old dates, on the other the new ones. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
 
 Each cell splits on its southwest–northeast diagonal. A triangle contributes only if all three vertices have heights on both dates. The calculation clips partially changed triangles at the threshold and integrates gain and loss separately. Common area means horizontal area. Two dates with no shared triangles have no net volume. The probe can still report two valid heights at an isolated point.
 
@@ -98,7 +115,7 @@ For another site, paste the public `visual` asset links ending in `TCI.tif` from
 
 ## Compare plan revisions
 
-[Cascade 17](../web_history_studio/?mode=2&view=change&separate=1) is a fictional six-level station with 256 placements. All ten construction dates are illustrative. Choose **Plan** for one level, or use **Display** to separate the floors in 3D. Select a floor bar or equipment tag. Orange lines appear at B and blue lines disappear. A revised placement may occupy two positions. Click either marker to inspect that version.
+[Cascade 17](../web_history_studio/?mode=2&view=change&separate=1) is a fictional six-level station with 256 placements. All ten construction dates are illustrative. Choose **Plan** for one level, or use **Display** to separate the floors in 3D. Select a floor bar or equipment tag. Orange lines appear at B and dashed blue lines disappear. A later date builds from the ground up, and an earlier one takes down from the top. A revised placement may occupy two positions. Click either marker to inspect that version.
 
 To try your own comparison, save two or more calibrated [Blueprint Studio projects](blueprints.md#export-and-reopen) as `.blueprint.json`. Open up to 32 together, with a combined size up to 96 MiB. Check their dates, origin, axes and level names. Every traced layer counts even when hidden in the editor. Raster underlays, text labels and external routes are omitted. The comparison uses registered project metres.
 
