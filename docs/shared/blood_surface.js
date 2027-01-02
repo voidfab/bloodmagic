@@ -1,6 +1,7 @@
 // Generic Blood surface ABI. The module owns its state, input mapping and RGBA pixels.
 let canvas = globalThis.document?.querySelector("canvas[data-blood]");
-const status = globalThis.document?.querySelector("[role=status]");
+// A page without a status line opens all the same. This one stays out of the page until a failure needs it.
+const status = globalThis.document?.querySelector("[role=status]") ?? globalThis.document?.createElement("p");
 const encoder = new TextEncoder();
 const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
@@ -26,7 +27,7 @@ async function read(url, signal, range = 0n, started, size, ready, progress) {
     const length = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
     let n = 0, received = 0;
     const tap = new TransformStream({ transform(chunk, output) {
-      progress?.(received += chunk.length, length);
+      progress?.(received += chunk.length, length, chunk);
       if (prefix && n < size) {
         const part = chunk.subarray(0, size - n);
         prefix.set(part, n);
@@ -383,7 +384,8 @@ function createSpeaker(device, wasm, api, id, send) {
 }
 
 // A file the page cannot start without. Its error carries the address.
-const need = url => read(url).catch(error => { error.file = url; throw error; });
+const need = (url, heard) => read(url, undefined, undefined, undefined, undefined, undefined, heard)
+  .catch(error => { error.file = url; throw error; });
 
 // A page may have several local surfaces. Blood selects one numbered
 // template and supplies its starting query before any assets are fetched.
@@ -416,7 +418,18 @@ async function run() {
   const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
   if ([...deferred].some(i => i >= 64 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
-  const load = i => i < paths.length ? need(sources[i]) : read(sources[i]).catch(() => empty);
+  // A page may show the main lines of its first picture while its files arrive. It gives their size.
+  const opening = document.querySelector("[data-opening]");
+  let arrived = 0;
+  const heard = opening && ((received, size, chunk) => {
+    try {
+      const share = Math.min(1, (arrived += chunk.length) / opening.dataset.opening);
+      opening.style.setProperty("--share", share);
+      if (share === 1) opening.dataset.arrived = "";
+    } catch {} // The files come first.
+  });
+  if (opening && !query) opening.dataset.plain = "";
+  const load = i => i < paths.length ? need(sources[i], heard) : read(sources[i]).catch(() => empty);
   // Start one declared whole file alongside the module for an exact page URL.
   // Blood still requests the slot. A different first view cancels the read.
   const hint = !location.hash && canvas.dataset.prime && JSON.parse(canvas.dataset.prime)[query];
@@ -427,7 +440,7 @@ async function run() {
   }
   let wasm;
   const [{ instance }, ...assets] = await Promise.all([
-    need(canvas.dataset.blood).then(data => WebAssembly.instantiate(wasm = data, {
+    need(canvas.dataset.blood, heard).then(data => WebAssembly.instantiate(wasm = data, {
       env: { blood_present_rgba: present }
     })),
     ...sources.map((_, i) => deferred.has(i) ? empty : load(i))
@@ -480,8 +493,10 @@ async function run() {
     await Promise.all([...deferred].map(async i => { assets[i] = await load(i); }));
     deferred.clear();
   }
-  for (const file of assets) {
-    if (!send(file, (p, n) => api.append(files, p, n))) throw new Error("Asset upload failed");
+  const give = data => send(data, (p, n) => api.append(files, p, n));
+  for (const [i, file] of assets.entries()) {
+    // An older module may let fewer files come later. What it refuses empty, it gets now.
+    if (!give(file) && !(deferred.delete(i) && give(await load(i)))) throw new Error("Asset upload failed");
   }
   assets.length = 0;
   resize();
@@ -513,8 +528,10 @@ async function run() {
         const size = api.supply_prefix && api.prefix_length?.(id, i);
         const result = read(sources[i], task.signal, range, first?.reply, size, prefix => {
           if (pending.get(i) === task) send(prefix, (p, n) => api.supply_prefix(id, i, p, n));
-        }, (received, total) => {
+        }, (received, total, chunk) => {
           last = performance.now();
+          // A module may use the start of a file while the rest is on its way.
+          if (pending.get(i) === task && !range) api.supply_part && send(chunk, (p, n) => api.supply_part(id, i, received - n, p, n));
           if (pending.get(i) === task) api.file_progress?.(id, i, received, total);
         }).catch(() => empty);
         result.then(data => {
@@ -1263,6 +1280,7 @@ async function run() {
       if (!status.hidden) {
         status.hidden = true;
         document.body.dataset.ready = "";
+        if (live?.dataset.opened) live.textContent = live.dataset.opened;
       }
       download();
       storage();
@@ -1330,6 +1348,7 @@ function failed(error) {
     e.textContent = text;
     return parent.appendChild(e);
   };
+  if (!status.isConnected) { status.role = "status"; canvas.after(status); }
   status.hidden = false;
   status.ariaLive = "off";
   status.replaceChildren();

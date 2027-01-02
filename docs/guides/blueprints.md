@@ -2,7 +2,9 @@
 
 [Cascade 17](../web_blueprint_studio/?site=campus) · [Pier 09 editor](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [Pier 09 map](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
-[Trace and register your own floor scans](./plan-tracing.md) with a two-storey Blood example, then open the result in Blueprint Studio.
+Use [assisted tracing](./plan-tracing.md) on a PDF or scan. Try [St. Croix](../web_blueprint_studio/desk.html?view=trace) or [Independence Hall](../web_blueprint_studio/desk.html?view=hall) to check wall proposals against the original drawings before lifting the accepted marks.
+
+Use [Fieldbook](./fieldbook.md) to find a feature in an elevation and its photographs. [Compare the entrance](../web_blueprint_studio/fieldbook.html?feature=door) with the Library of Congress images of Independence Hall.
 
 ## Try Blueprint Desk
 
@@ -53,7 +55,7 @@ blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samp
 
 Choose **File → St. Croix Island** or press **U** followed by **L**. The example downloads only when requested. The same project opens offline on desktop. It includes the scans, level registration, editable traces, doors and seven saved views. Save a copy before experimenting.
 
-1. Start in **Structure** with the building at its estimated heights. Select **Separate** to move the floors apart for inspection. Change floors with Page Up or Page Down. On the Lantern level, **Isolate** shows the gallery, hatch, lantern room and chimney cap.
+1. Start in **Structure** with the building at its estimated heights. Select **Separate** to move the floors apart for inspection. The chosen floor stays where it is, and selecting it again brings the same view back. **Duplicate** in Edit lifts a copy out of the chosen floor, a removed floor slides out to the side, and Undo brings it back from there. Change floors with Page Up or Page Down. On the Lantern level, **Isolate** shows the gallery, hatch, lantern room and chimney cap.
 2. Use **Plan** to see the whole survey sheet. **H** cycles blueprint, original paper and trace alone. Zoom into the doors around room 105 and the west porch. Select a swing door to inspect its pivot and travel.
 3. In **Compare**, choose **Lift plans**. Stop on the stack, select a point and slide to the assembly. Select a level label to change focus. **3D** takes the pin to the vertical check. The levels carry one shared horizontal coordinate system.
 4. In **Walk**, use the brackets to move through the saved viewpoints. **Edit** lets you change the paths and placements like any other project.

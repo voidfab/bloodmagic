@@ -24,3 +24,10 @@ let json=d.json()?
 - `undo()` reverses an edit and `undo(true)` replays it. Each stack keeps up to 96 entries with a 32 MiB estimated payload budget. A single oversized operation remains undoable until another change displaces it. Call `saved()` after saving, then use `dirty()` to detect unsaved edits. The history is local to the open drawing.
 
 The [reference drawing](../../../docs/web_project_studio/data/cascade.blueprint.json.gz) exercises six floors, 23,479 paths, 256 placements and 19 saved views. Its facility and devices are fictional.
+## Review a scan
+
+Create a `TraceSheet` for a `bm_plan_trace.Window`, propose candidates from its mask and pass the sheet to `TraceReview.begin`. A `Proposal` retains the original reading, its check count and any revised geometry. Editing an accepted mark makes it pending again. A group decision affects only pending marks in that class. `rescan` requires explicit replacement if observations would be lost. It restores the previous crop, threshold, proposals and decisions with one undo.
+
+Picks and geometry in `TraceShape` use crop pixels. Scale marks and `RegistrationReview` pairs use **full scan pixels with Y down**. The separate drawing editor uses Y up. Set aside at least two checks before fitting four or more non-collinear ties. Compare the held-out errors for similarity and affine fits. The most flexible model may put new corners farther from the ink.
+
+Use `coverage(mask)` to measure accepted ink. Pass `true` as a second argument for a preview that includes pending observations. Rejected marks are excluded in either case. Lettering and hatch marks can remain unexplained on an accurate plan.
