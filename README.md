@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-510 libraries for UI, graphics, audio, maps and science.
+511 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -115,7 +115,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-45 packages to build on. A core package depends only on other core packages.
+46 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -133,6 +133,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_dock`](libs/ui/bm_dock/) | Split-tree docking and tab strips |
 | [`bm_charts`](libs/ui/bm_charts/) | Streaming lines, candles, bars and heatmaps |
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Animate moving destinations, shared controls, waves and local clocks |
+| [`bm_opening`](libs/ui/bm_opening/) | Small line drawings that a page shows before its module runs |
 | [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Drag a control around a closed path through crossings and full turns |
 | [`bm_agent_control`](libs/ui/bm_agent_control/) | Control registry and command protocol for agents |
@@ -218,7 +219,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 420 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 510 libraries and 32 tools.
+The other 420 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 511 libraries and 33 tools.
 <!-- packages:end -->
 
 ## Native examples
