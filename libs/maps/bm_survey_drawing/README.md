@@ -12,7 +12,7 @@ d.dimension(a,bm_survey_drawing.at(0.93,0.0,0.0),bm_survey_drawing.at(0.0,-0.4,0
 ```
 
 - `part` returns a one-based ID. Keep it stable. `anchor` locates the point used for camera comparisons. State whether a feature came from a survey, a trace, an inference or a symbol.
-- A `Member` is an axis-aligned solid. `line`, `edge`, `path` and `ring` add unfilled strokes. `Wall.pierce` leaves openings in a wall so the section cuts through the actual gaps.
+- A `Member` is an axis-aligned solid. `line`, `edge`, `path` and `ring` add unfilled strokes. `Wall.pierce` leaves openings in a wall so the section cuts through the actual gaps. Provide up to 1,024 disjoint rectangles in any order, including transoms above doors. Touching edges are allowed. A rejected group adds no ink or solids.
 - `outline` supplies a horizontal perimeter. `level`, `dimension` and `detail` supply annotations. Mark `exterior_only` for a shell with unknown rooms.
 - Call `check` before rendering. `encode` and `decode` validate the JSON drawing. `wireframe` can keep either side of a `Cut`, or give just the intersections with the cutting plane. The result passes to `bm_plan_exchange.wire_obj` or `wire_dxf`.
 
