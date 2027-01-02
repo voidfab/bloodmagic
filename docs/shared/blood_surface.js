@@ -330,7 +330,7 @@ function audioThread() {
     }
   });
 }
-function createSpeaker(device, wasm, api, id, send) {
+function createSpeaker(device, out, wasm, api, id, send) {
   const UNAVAILABLE = 0, READY = 1, LOST = 2;
   let node, ready = false, closed = false;
   const outbox = api.blood_alloc(AUDIO_LIMIT, 16) >>> 0;
@@ -376,7 +376,7 @@ function createSpeaker(device, wasm, api, id, send) {
       send(new Uint8Array(buffer, 0, size), (p, n) => api.audio_played(id, device.outputLatency || device.baseLatency || 0, p, n));
       node.port.postMessage(buffer, [buffer]);
     };
-    node.connect(device.destination);
+    node.connect(out);
   }
   open().catch(e => lose(e.message));
   // While this is open the thread plays. Once it closes the buffers do.
@@ -418,17 +418,25 @@ async function run() {
   const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
   if ([...deferred].some(i => i >= 64 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
-  // A page may show the main lines of its first picture while its files arrive. It gives their size.
+  // A page may show the main lines of its first picture while its files arrive. It gives their size, or the sizes
+  // for each address that has such a picture. A template in it holds what only its own address shows.
   const opening = document.querySelector("[data-opening]");
+  let sizes = {};
+  try { sizes = JSON.parse(opening?.dataset.opening ?? "{}"); } catch {}
+  if (sizes > 0) sizes = { "": sizes };
+  const plain = Object.hasOwn(sizes, query);
   let arrived = 0;
   const heard = opening && ((received, size, chunk) => {
     try {
-      const share = Math.min(1, (arrived += chunk.length) / opening.dataset.opening);
+      const share = Math.min(1, (arrived += chunk.length) / (sizes[query] ?? sizes[""]));
       opening.style.setProperty("--share", share);
       if (share === 1) opening.dataset.arrived = "";
     } catch {} // The files come first.
   });
-  if (opening && !query) opening.dataset.plain = "";
+  if (plain) {
+    for (const t of opening.querySelectorAll("template")) if (t.dataset.address === query) t.replaceWith(t.content);
+    opening.dataset.plain = query;
+  }
   const load = i => i < paths.length ? need(sources[i], heard) : read(sources[i]).catch(() => empty);
   // Start one declared whole file alongside the module for an exact page URL.
   // Blood still requests the slot. A different first view cancels the read.
@@ -530,6 +538,7 @@ async function run() {
           if (pending.get(i) === task) send(prefix, (p, n) => api.supply_prefix(id, i, p, n));
         }, (received, total, chunk) => {
           last = performance.now();
+          if (first) heard?.(received, total, chunk);
           // A module may use the start of a file while the rest is on its way.
           if (pending.get(i) === task && !range) api.supply_part && send(chunk, (p, n) => api.supply_part(id, i, received - n, p, n));
           if (pending.get(i) === task) api.file_progress?.(id, i, received, total);
@@ -570,12 +579,38 @@ async function run() {
   // Optional audio device. Buffer scheduling stays here. The module
   // supplies two 48 kHz planes and changes its stream ID to flush them.
   const framesPerBlock = 2048;
-  let device, stream, next, pcm, speaker, waking = false, pressed = false;
+  let device, out, stream, next, pcm, speaker, waking = false, pressed = false;
   const queued = new Set();
   function flush() {
     for (const source of queued) { source.stop(); source.disconnect(); }
     queued.clear();
     next = 0;
+  }
+  // All sound of the page goes through `out`. In a hidden tab it fades away and the device sleeps; when the tab is
+  // back, it wakes and fades in. The fade and its end are set on the clock of the sound, since timers run late there.
+  const FADE = .01; // Seconds in which it falls to a third. After 50 ms less than a hundredth is left.
+  let asleep = false, back = false, lull;
+  function visible() {
+    asleep = document.hidden;
+    lull = undefined;
+    if (!device) return;
+    back = !asleep;
+    if (back) {
+      if (stream) device.resume().catch(failed);
+      return;
+    }
+    out.gain.setTargetAtTime(0, device.currentTime, FADE);
+    // A moment of nothing that is over when the fade is. Coming back before then leaves it without effect.
+    const rest = lull = device.createBufferSource();
+    rest.buffer = device.createBuffer(1, 1, 48000);
+    rest.connect(out);
+    rest.onended = () => {
+      rest.disconnect();
+      if (lull !== rest) return;
+      flush();
+      device.suspend().catch(() => {});
+    };
+    rest.start(device.currentTime + .06);
   }
   function failed() {
     flush();
@@ -583,21 +618,34 @@ async function run() {
     stream = undefined;
   }
   function sound() {
-    if (!api.audio) return;
+    if (!api.audio || asleep) return;
     if (waking) { pressed = true; return; }
     const requested = api.audio(id);
     if (requested === stream) return;
     flush();
     stream = requested;
+    // Something new begins as it is meant to.
+    if (back) { back = false; out.gain.setValueAtTime(1, device.currentTime); }
     if (!stream) { device?.suspend().catch(() => {}); return; }
     try {
-      device ??= new AudioContext({ sampleRate: 48000 });
+      if (!device) {
+        device = new AudioContext({ sampleRate: 48000 });
+        out = device.createGain();
+        out.connect(device.destination);
+      }
       device.resume().catch(failed);
-      if (wasm) { speaker = createSpeaker(device, wasm, api, id, send); wasm = undefined; }
+      if (wasm) { speaker = createSpeaker(device, out, wasm, api, id, send); wasm = undefined; }
     } catch { failed(); }
   }
   function fill(clock) {
-    if (speaker?.open || !(stream > 0) || device?.state !== "running") return;
+    if (!stream || device?.state !== "running") return;
+    if (back) {
+      // What still sounds comes back at once. What ran out comes in with its next block.
+      back = false;
+      const now = device.currentTime;
+      out.gain.setTargetAtTime(1, speaker?.open || next > now ? now : now + .008, FADE);
+    }
+    if (speaker?.open || !(stream > 0)) return;
     const count = framesPerBlock;
     pcm ??= alloc(count * 8);
     const now = device.currentTime;
@@ -610,7 +658,7 @@ async function run() {
       for (let i = 0; i < 2; i++) {
         node.buffer.copyToChannel(new Float32Array(api.memory.buffer, pcm + i * count * 4, count), i);
       }
-      node.connect(device.destination);
+      node.connect(out);
       node.onended = () => { queued.delete(node); node.disconnect(); };
       queued.add(node);
       node.start(next);
@@ -1277,7 +1325,8 @@ async function run() {
       if (api.read_spec) syncRead();
       if (api.image_size) decodeImage();
       if (!api.present) present(buffer, length);
-      if (!status.hidden) {
+      // What a page shows first may need a file that the module itself asks for. The main lines stay until it is here.
+      if (!status.hidden && !(plain && pending.has(hint))) {
         status.hidden = true;
         document.body.dataset.ready = "";
         if (live?.dataset.opened) live.textContent = live.dataset.opened;
@@ -1318,8 +1367,10 @@ async function run() {
   paint(performance.now());
   if (deferred.size) addEventListener("pageshow", () => syncFiles());
   if (api.read_spec) addEventListener("pageshow", () => syncRead());
-  if (api.hidden) document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { api.hidden(id); syncRequest(); syncDevices(); speaker?.relay(); sound(); }
+  if (api.hidden || api.audio) document.addEventListener("visibilitychange", () => {
+    visible();
+    if (!asleep || !api.hidden) return;
+    api.hidden(id); syncRequest(); syncDevices(); speaker?.relay();
   });
   addEventListener("pagehide", e => {
     ++ticket;

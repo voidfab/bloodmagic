@@ -70,6 +70,42 @@ blood run interiors.main -- --contacts freiburg.bmr desk-pairs.png
 
 For another RGB-D source supply its own lens, units, filenames, orientation, registration and timing limits. Depth along the viewing ray must be converted to optical-axis depth before calling `pick`. Never assume that a depth and colour stream with the same dimensions share the same optical frame.
 
+## Compare a drawing with registered depth
+
+[Walk the check in Interiors](https://voidfab.github.io/bloodmagic/web_blueprint_studio/interiors.html?room=freiburg&view=3&cell=360,245&tour=compare). Use the packaged file to reproduce the 16-view result. The trajectory and original PNGs are needed only for the last command.
+
+```sh
+room=docs/web_blueprint_studio/samples/interiors/freiburg.bmr
+blood build --release interiors.main -o interiors
+./interiors --depth-check "$room" 25 > report.json
+./interiors --depth-atlas "$room" atlas.png 25
+./interiors --depth-row "$room" 3 245 row.json 25
+./interiors --depth-row "$room" 3 245 row.obj 25
+./interiors --depth-row "$room" 3 245 row.dxf 25
+./interiors --depth-sequence "$room" "$office" 25 > sequence.json
+```
+
+The final argument is the review band in millimetres. It defaults to 25. Choose new output paths. The JSON uses metres. Source numbers in the commands and reports start at 1, as do part numbers. Part 0 is the whole image in the summary and the absence of a drawn face in a sample. Rows and columns start at 0. Several plates can show one source. Each source counts once.
+
+- **Supply a registered pair.** Use a linear pinhole camera and optical-axis depth. Convert radial ranges to camera Z first. The two grids must have the same aspect and registration. If their resolutions differ, intrinsics scale to the depth grid. Keep the poses, drawing and depths in the same metric frame. The comparison never adjusts the drawing.
+- **Cast against the drawing.** `bm_room_survey.DepthModel.prepare` gives each solid face or planar facet an ID. `compare` uses `bm_multiview.Raster.faces` to keep the front surface at each original pixel centre. A line has no area. Void faces leave the ray open. Glass and symbolic faces mask objects behind them.
+- **Check eligibility.** Missing returns, uncovered rays, glass, symbols, grazing views and edges stay out of the denominator. Default edge checks reject the border, a four-neighbour face change, missing depth or a depth jump over the larger of 15 mm and 2% of the smaller depth. The minimum absolute viewing cosine is 0.20. See `DepthPolicy` to change these thresholds.
+- **Read the sign.** Let `r = ((u − cx)/fx, (v − cy)/fy, 1)` and let `n` be the unit face normal in camera coordinates. The signed offset is `(return Z − drawing Z) × abs(n · r)`. A negative value means a nearer return. Keep the axial difference separate. In source 3 at column 360 on row 245, the two values are −74.0 and −143.2 mm respectively. A nearer object can explain a large departure.
+- **Inspect the row.** `DepthSheet.section` returns the measured and drawing positions in room coordinates. JSON keeps both traces, units, calibration, labels, gaps, policy and sample states. OBJ and DXF contain separate Drawing and Return lines. The measured trace stops at gaps or jumps and the drawing trace stops when the face changes. Isolated points remain in JSON.
+- **Check another angle.** `DepthPin.read` anchors an actual return. `visit` projects it into a second camera and samples reciprocal depth at subpixel resolution. The axial test allows half a depth step for quantization. A missing or discontinuous observation has no residual. A depth match cannot by itself establish object identity.
+
+### Check a recording outside the chosen views
+
+`--depth-sequence` reads the Freiburg 3 manifests and raw depth images. It verifies the original names, lenses and poses against the supplied room. Each accepted pair gets a group before comparison. Group 0 holds original exposures, group 1 other exposures less than one second from an original, and group 2 the rest. The reader refuses a reused depth association. `frames` includes both filenames, the zero-based RGB manifest index, timing and per-frame counts. On another sensor, use its own registration and pass each paired frame to `DepthSeries.measure` with the desired group. `DepthSeries.totals` returns the whole-frame entry followed by the drawing parts.
+
+| Freiburg 3 at ±25 mm | Frames | Tested cells | In band | Share of tested cells | Mean of frame shares |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 16 | 3,164,744 | 2,087,245 | 65.95% | 65.90% |
+| Adjacent | 870 | 170,347,061 | 110,493,389 | 64.86% | 64.92% |
+| Held out | 1,594 | 297,408,461 | 189,169,988 | 63.61% | 62.74% |
+
+105 RGB frames lacked a qualifying pair or pose. The held-out group contains 489,676,800 cells in total. Of these, 192,268,339 lack a usable comparison. An empty denominator has no score. A frame contributes to a part's mean only if it has at least one tested cell on that part. The pixel share gives more weight to close-ups. These are correlated measurements in a single recording. The depth camera, calibration and scene are shared, and some worktop depths informed the original drawing. The results measure consistency, with no independent claim about absolute survey accuracy.
+
 ## Edit an existing room or supply your own
 
 Start with the closest camera arrangement. This works offline from the repository root with the files in [samples/interiors](../../../docs/web_blueprint_studio/samples/interiors). No original dataset download is needed.
