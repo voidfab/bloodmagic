@@ -1,6 +1,6 @@
 # Package catalog
 
-511 libraries and 33 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+514 libraries and 33 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -288,7 +288,7 @@
 
 ## Interface
 
-116 packages in `libs/ui`: components, editors, charts and complete workspaces.
+117 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -398,6 +398,7 @@
 | [`bm_trace_desk`](libs/ui/bm_trace_desk/) | Experimental | Calibrate scans, review assisted tracing and lift accepted marks into a building |
 | [`bm_photo_desk`](libs/ui/bm_photo_desk/) | Experimental | Compare measured elevations with photographs, inspect control errors and revisit a feature |
 | [`bm_viewpoint_desk`](libs/ui/bm_viewpoint_desk/) | Experimental | Link wireframes, floor plans, elevations and sections to calibrated photographs |
+| [`bm_room_desk`](libs/ui/bm_room_desk/) | Experimental | Orbit cutaway interiors and inspect camera registration, section planes and measured depth |
 | [`bm_blueprint_desk`](libs/ui/bm_blueprint_desk/) | Experimental | Edit measured floor plans, orbit an assembly and walk between saved views |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
@@ -549,7 +550,7 @@
 
 ## Audio
 
-29 packages in `libs/audio`: capture, processing, metering and synthesis.
+30 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -562,6 +563,7 @@
 | [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |
+| [`bm_reactor_score`](libs/audio/bm_reactor_score/) | Experimental | Music and strikes for the three fusion machines |
 | [`bm_audio_reverb`](libs/audio/bm_audio_reverb/) | Experimental | Feedback-delay-network reverb |
 | [`bm_audio_vqe`](libs/audio/bm_audio_vqe/) | Experimental | Echo cancellation, beamforming and voice enhancement |
 | [`bm_audio_spectral`](libs/audio/bm_audio_spectral/) | Experimental | Mel features, pitch and formants |
@@ -609,7 +611,7 @@
 
 ## Maps
 
-39 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+40 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -634,6 +636,7 @@
 | [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read PDF, DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
+| [`bm_room_survey`](libs/maps/bm_room_survey/) | Experimental | Align interior surveys and calibrate drawings against independent camera observations |
 | [`bm_survey_drawing`](libs/maps/bm_survey_drawing/) | Experimental | Build metric line drawings with labelled parts, source evidence, dimensions and section cuts |
 | [`bm_survey_photos`](libs/maps/bm_survey_photos/) | Experimental | Register photographs to a drawing, check cameras and track coverage by feature |
 | [`bm_multiview`](libs/maps/bm_multiview/) | Experimental | Import calibrated photographs, project a model and select complementary views |

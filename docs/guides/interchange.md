@@ -41,6 +41,25 @@ Run times come from a static [MTA weekday schedule](https://www.mta.info/develop
 
 Use the eye button for stop names, trails, wire intensity and route isolation. The studio respects reduced motion for view changes. Playback starts on request. **Time** isolates one route. Its extent includes the earliest and latest calls of runs intersecting the window, so it can extend beyond the lower chart. On very large schedules the section samples background traces and retains the selected run. The run menu still includes all trips.
 
+When you choose another time, every train runs there by its own timetable. It waits at its stops, leaves the map at the end of its run, and draws the way that it has just covered behind it. A ring opens at each stop where a train calls. The clock itself is set at once, so you can go on working. Take hold of a marker and the trains stop where they are. With reduced motion they stand at the new time immediately.
+
+## Let an agent work the page
+
+An agent reads every control of the studio and works it the way a key or a finger does, with the same movement.
+
+```js
+const page = document.querySelector("canvas").bloodAgent;
+await page.read();                        // every control, one on a line
+await page.act("select route 2");         // Route E
+await page.act("choose stops 3");         // the clock goes to the arrival there
+await page.act("slider time 29400");      // seconds of the service day
+await page.act("select view 2");          // the time section
+```
+
+The table `run` lists the trips of the route, `stops` the calls of the chosen trip, and `trains` everything that is out at this second. Rows are counted from one.
+
+A person always goes first. While a finger is on the page or a panel is open, an agent can read but not act. **Hold agents** in the strip stops all of them. Before an agent saves a file, it has to ask. Of a schedule that you opened yourself an agent learns only that it is open. It can ask to read it, and you can take your permission back at any time.
+
 ## Bring a schedule
 
 Use **Open** and **Download starter JSON** for the [parcel exchange file](../web_interchange_studio/data/parcel.json). It contains illustrative equipment, four conveyors and a reverse run. Edit a copy and open it in the same dialog. The studio reads the file locally and keeps the previous network if validation fails.
