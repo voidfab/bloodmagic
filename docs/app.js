@@ -1098,7 +1098,7 @@ fn send(mut desk:bm_motion_desk.Desk) {
     name: "Vesper",
     primitive: "bm_inscription + bm_corona + bm_antiphon",
     wasmSize: "1.77 MiB",
-    wasmBytes: "1,851,341 B",
+    wasmBytes: "1,851,366 B",
     summary: "Drawing · Stereo score",
     metrics: [["Folios", "08"], ["Tour", "97 s"]],
     wgslLines: "Two shadows · Four voices",
