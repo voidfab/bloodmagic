@@ -43,3 +43,9 @@ Use `Room.measured` with an independently known length for the exact reference i
 A `Portfolio` holds up to 24 entries. Add complete room records with `add`, then `encode` the index. A client can `decode` the directory and open just one `preview`. The returned `Proof` retains all drawing information, camera models and smaller pictures. Load a full record only for a selected entry.
 
 Use `resolve` to check and decode every image record and depth stream. For interactive use pass the preview and the companion bytes to `Portfolio.album`. This checks the identity, shared drawing, image dimensions, depth envelopes and full file checksum. `Album.develop` expands one selected depth plane, dropping the previous plane. A malformed compressed stream is rejected when opened. Keep previews and companion files from the same build.
+
+## Assemble from your own sources
+
+Pass a `Survey`, a `bm_survey_drawing.Drawing` and one `Negative` per source to `Room.assemble`. All cameras, parts and reference points must already use the same frame. Each plate identifies its source by zero-based index and uses that source's optical centre. Several plates can share a single exposure.
+
+The assembler validates sizes, poses, relationships, parts and depth, decodes each source JPEG once and generates the rectified plates at the requested JPEG quality (1–100, default 89). It retains the source bytes. It rejects inconsistent inputs before returning a room. Use `Room.encode` for interchange. The [example folder reader](../../../examples/interiors/src/folder.blood) demonstrates file handling separately.
