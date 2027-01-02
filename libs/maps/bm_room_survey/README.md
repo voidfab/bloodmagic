@@ -29,3 +29,17 @@ Use `Room.check` before export and `Room.decode` on import. The decoder bounds a
 To open an axonometric view, pass `room.open(view.frame.forward.neg())` to `bm_drafting.draw_visible`. A mask leaves the original part IDs intact. Use all parts for a view from inside the room.
 
 See the [interior study](../../../examples/interiors/recipe/README.md) for the building-specific steps.
+
+## From a mark to a verified point
+
+`Survey.mapping(i)` pairs the rectilinear frame of plate `i` with its original sensor. Use `original` and `rectified` to convert pixels, and check the destination bounds. `Mapping.measured` back-projects registered axial depth. A missing or zero return produces no point.
+
+To work with photographs alone, take a `Mark` in original pixels. `Survey.partner` suggests a second plate based on overlap and ray angle. Follow `Sensor.epipolar` from the first mark through that camera and confirm the feature visually. `Survey.intersect` requires two separate optical centres and defaults to 3 px tolerance and 3° parallax. `Survey.residual` compares a third independent observation without moving the solution. The interactive [room desk](../../ui/bm_room_desk) uses a 4 px tolerance for pointer input. Multi-camera robust fitting is available separately through `locate`.
+
+Use `Room.measured` with an independently known length for the exact reference in the file. It consumes a room with an assumed scale, applying one common scale to the drawing, camera centres and datum endpoints. The supplied length does not validate the rest of the geometry. Ranges or a non-assumed scale prevent replacement.
+
+## Loading large surveys
+
+A `Portfolio` holds up to 24 entries. Add complete room records with `add`, then `encode` the index. A client can `decode` the directory and open just one `preview`. The returned `Proof` retains all drawing information, camera models and smaller pictures. Load a full record only for a selected entry.
+
+Use `resolve` to check and decode every image record and depth stream. For interactive use pass the preview and the companion bytes to `Portfolio.album`. This checks the identity, shared drawing, image dimensions, depth envelopes and full file checksum. `Album.develop` expands one selected depth plane, dropping the previous plane. A malformed compressed stream is rejected when opened. Keep previews and companion files from the same build.

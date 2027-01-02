@@ -17,3 +17,13 @@ The [recipe](../../../examples/viewpoints/recipe/README.md) shows the distinctio
 Text and binary readers accept pinhole, simple pinhole, simple radial, radial, OpenCV and their supported fisheye counterparts. A fisheye lens uses the angular polynomial over the front hemisphere and may have four coefficients. Pixel centres start at (0.5, 0.5). Resize the lens when resizing a source image. Cropping also changes its principal point.
 
 Wrap a frame in `Sensor` to cast rays or to resample the original photograph. Set `panorama` only for a full 2:1 equirectangular source. Its horizontal seam is behind the camera. `rectify` rotates or reframes about the original eye. `sample` can place a regular pixel grid on a wall via `ImagePlane`. It cannot remove occlusions or correct the depth of furniture in front of the wall. Several crops of a panorama share one eye, so they provide no stereo baseline.
+
+## Correspondence and depth
+
+`Sensor.epipolar` projects a bounded interval of one observing ray onto another sensor. The result is a series of segments in the receiving lens's pixel coordinates. Clip them to the image. Panoramic segments stop at the rear seam. Empty output can indicate a repeated optical centre or lack of overlap. The guide shows possible matches. It gives no assurance that the selected point is visible through intervening objects.
+
+For registered depth use `Trajectory.tum` for camera-to-world poses and `Sequence.read` for the timestamped colour and range lists. Set explicit upper bounds for pose gaps and `Sequence.nearest` time skew. A filename in a list is data. Resolve it against a trusted dataset root in the host.
+
+Use `RangeImage.png16` for a single-channel, unsigned 16-bit depth PNG. Supply metres per unit along the optical axis. Zero represents no return. `RangeImage.pick` back-projects a sample with its intrinsics. `soundings` returns a spatially sampled set of oriented points. Do not combine an unregistered depth sensor with a colour camera without the inter-camera transform.
+
+`DepthHeader.inspect` checks dimensions, unit, byte budget and packet length before allocation. `RangeImage.decode` performs the full stream check. See the [interior recipe](../../../examples/interiors/recipe/README.md) for a working RGB-D import.
