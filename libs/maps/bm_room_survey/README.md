@@ -49,3 +49,18 @@ Use `resolve` to check and decode every image record and depth stream. For inter
 Pass a `Survey`, a `bm_survey_drawing.Drawing` and one `Negative` per source to `Room.assemble`. All cameras, parts and reference points must already use the same frame. Each plate identifies its source by zero-based index and uses that source's optical centre. Several plates can share a single exposure.
 
 The assembler validates sizes, poses, relationships, parts and depth, decodes each source JPEG once and generates the rectified plates at the requested JPEG quality (1–100, default 89). It retains the source bytes. It rejects inconsistent inputs before returning a room. Use `Room.encode` for interchange. The [example folder reader](../../../examples/interiors/src/folder.blood) demonstrates file handling separately.
+
+## Draw from image observations
+
+Make one `Trace.new()` per room. Each of the four operations appends one vertex if its input is usable. The first vertex starts a stroke. A rejected input leaves the active stroke unchanged.
+
+| Operation | Source of the coordinate |
+| --- | --- |
+| `stereo` | Two calibrated exposures. A third mark, when supplied, checks the result. |
+| `control` | An existing entry in `Survey.checks()`. All fitting marks are used. |
+| `plane` | One ray and an explicit X, Y or Z plane in local metres. |
+| `range` | One ray and a registered depth sample. Holes are refused. |
+
+Use `lift` to start the next independent stroke and `undo` to remove a pending break or the last vertex. `length` adds only the drawn segments. Inspect `get(i)` for the source method, position and optional error in original pixels. A stroke needs at least two distinct points. Save with `Trace.save(original)` or consume an editable room with `Room.traced`. Both recompute the picks against the input, refusing a changed observation that moves a point. No source photographs or depth values are rewritten.
+
+A stroke becomes a named drawing part in the Field layer. Its note gives one-based landmark numbers in path order. A depth-only path receives Survey evidence. A path relying on a plane is Inferred. All other captured paths are Trace. The room limit of 512 landmarks includes the new vertices. Existing control checks are kept separate from the copied fitting observations.
