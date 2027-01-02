@@ -334,7 +334,7 @@ The offline drawing and Studio tour use the same camera paths. Use `--study --to
 
 ```sh
 ./fusion --sound sequence.wav
-./fusion --sequence --data --uhd --smooth --frames 1920 | ffmpeg -f rawvideo -pix_fmt rgba -s:v 3840x2160 -framerate 60 -i pipe:0 -i sequence.wav -vf 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p' -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:v libx264 -crf 15 -c:a aac -b:a 320k -movflags +faststart power-up.mp4
+./fusion --sequence --data --uhd --smooth --frames 1920 | ffmpeg -f rawvideo -pix_fmt rgba -s:v 3840x2160 -framerate 60 -i pipe:0 -i sequence.wav -vf 'tpad=stop_mode=clone:stop_duration=5.5,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p' -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:v libx264 -crf 15 -c:a aac -b:a 320k -movflags +faststart power-up.mp4
 ```
 
 `--smooth` draws each frame four times on a rotated subpixel grid. The [cutaway library](../api/bm_cutaway.html) combines the samples in linear light. The camera moves for one third of a frame, while labels, instruments and pulses stay on the exact cue. A still uses all four positions at the same instant. At 4K the extra buffer takes about 47.5 MiB. Omit `--smooth` for a quick pass. The interactive Studio draws once per update.
@@ -343,7 +343,11 @@ During a start, the camera settles before the brightest plasma and holds still w
 
 To check an encoded film, run `blood run bm_capture.main -- --read power-up.mp4`. Check each size you plan to distribute. A coil can cover several bright pixels at 4K and only a fraction of a pixel after resizing. For stills, use the [peak comparison](../web_schematic_studio/?mode=fusion&startup=1&phase=0.75&run=0&data=1) or choose **K** in the studio.
 
-`--sound` generates a separate 48 kHz stereo WAV using [synthesis](../api/bm_synth_dsp.html), [reverb](../api/bm_audio_reverb.html) and [PCM encoding](../api/bm_audio_codec_pcm.html). The effects are original sound design. Skip the first command and omit `-i sequence.wav`, `-c:a aac` and `-b:a 320k` for a silent film. Omit `--uhd` and change the frame size to `1920x1080` for HD.
+`--sound` writes the music of the sequence as a separate 48 kHz stereo WAV. It is 37.5 seconds long: the machines burn on for 5.5 seconds after the last drawing, and `tpad` holds that drawing as long. Add `--compare` for the comparison alone, or `--tokamak`, `--pacific` or `--stellaris` for one machine. For a silent film, skip the first command and omit `-i sequence.wav`, the `tpad` part, `-c:a aac` and `-b:a 320k`. Omit `--uhd` and change the frame size to `1920x1080` for HD.
+
+The [score](../api/bm_reactor_score.html) is made from nothing by the library. It follows the same curves as the drawing. Each machine has a voice: the coils of the tokamak hum, beat against each other and lock; the switches of the pulsed machine gather on both sides; one line runs four times round the stellarator. Every start climbs, holds still for a third of a second and lights on the frame. The first three end on open chords. The note that makes the chord whole comes only when all three light together.
+
+In the studio, press **M** or the key with the loudspeaker while a power-up is shown. The sound is off until then. It keeps step when you pause, drag the time or change the speed, and **K** plays the light once and lets it ring.
 
 ## Rebuild the examples
 
