@@ -26,7 +26,7 @@ async function read(url, signal, range = 0n, started, size, ready, progress) {
     const length = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
     let n = 0, received = 0;
     const tap = new TransformStream({ transform(chunk, output) {
-      progress?.(received += chunk.length, length);
+      progress?.(received += chunk.length, length, chunk);
       if (prefix && n < size) {
         const part = chunk.subarray(0, size - n);
         prefix.set(part, n);
@@ -480,8 +480,10 @@ async function run() {
     await Promise.all([...deferred].map(async i => { assets[i] = await load(i); }));
     deferred.clear();
   }
-  for (const file of assets) {
-    if (!send(file, (p, n) => api.append(files, p, n))) throw new Error("Asset upload failed");
+  const give = data => send(data, (p, n) => api.append(files, p, n));
+  for (const [i, file] of assets.entries()) {
+    // An older module may let fewer files come later. What it refuses empty, it gets now.
+    if (!give(file) && !(deferred.delete(i) && give(await load(i)))) throw new Error("Asset upload failed");
   }
   assets.length = 0;
   resize();
@@ -513,8 +515,10 @@ async function run() {
         const size = api.supply_prefix && api.prefix_length?.(id, i);
         const result = read(sources[i], task.signal, range, first?.reply, size, prefix => {
           if (pending.get(i) === task) send(prefix, (p, n) => api.supply_prefix(id, i, p, n));
-        }, (received, total) => {
+        }, (received, total, chunk) => {
           last = performance.now();
+          // A module may use the start of a file while the rest is on its way.
+          if (pending.get(i) === task && !range) api.supply_part && send(chunk, (p, n) => api.supply_part(id, i, received - n, p, n));
           if (pending.get(i) === task) api.file_progress?.(id, i, received, total);
         }).catch(() => empty);
         result.then(data => {
@@ -1339,7 +1343,11 @@ function failed(error) {
   status.style.cssText = "font:500 15px/1.5 Inter,system-ui,sans-serif;box-sizing:border-box;padding:0 16px;overflow-wrap:anywhere;text-wrap:balance";
   const alert = add(status, "span", "display:block", "");
   alert.role = "alert";
-  add(alert, "span", "display:block", error.file ? "Could not open this page. A file did not arrive." : "Could not open this page.");
+  const line = add(alert, "span", "display:block", "");
+  // The cross that stands before every failure, so the words are told from others by its shape.
+  add(line, "span", "display:inline-block;width:12px;height:12px;margin-right:8px;vertical-align:-1px;background:currentColor;" +
+    "clip-path:polygon(14% 0,50% 36%,86% 0,100% 14%,64% 50%,100% 86%,86% 100%,50% 64%,14% 100%,0 86%,36% 50%,0 14%)", "");
+  line.append(error.file ? "Could not open this page. A file did not arrive." : "Could not open this page.");
   add(alert, "small", "display:block;margin-top:6px;font-size:13px;font-weight:400;opacity:.7", error.file?.split("/").pop() ?? error.message);
   // Neither a bad link nor a browser without WebAssembly gets better by itself.
   if (!globalThis.WebAssembly || /view link/i.test(error.message)) return;

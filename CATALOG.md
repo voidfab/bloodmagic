@@ -1,6 +1,6 @@
 # Package catalog
 
-497 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+510 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -288,7 +288,7 @@
 
 ## Interface
 
-106 packages in `libs/ui`: components, editors, charts and complete workspaces.
+115 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -298,6 +298,8 @@
 | [`bm_chrome`](libs/ui/bm_chrome/) | Experimental | Window chrome, tab strips and status bars |
 | [`bm_surface`](libs/ui/bm_surface/) | Core | Industrial controls, hit testing and the browser interface for portable surfaces |
 | [`bm_surface_window`](libs/ui/bm_surface_window/) | Experimental | Native input and frame presentation for Blood surfaces |
+| [`bm_surface_profile`](libs/ui/bm_surface_profile/) | Experimental | Replay input, time rendering and compare frame checksums on Blood surfaces |
+| [`bm_surface_film`](libs/ui/bm_surface_film/) | Experimental | Record a guided tour from the running Blood surface on a fixed clock |
 | [`bm_forms`](libs/ui/bm_forms/) | Experimental | Text inputs, scrubbers, comboboxes and color picker |
 | [`bm_overlay`](libs/ui/bm_overlay/) | Experimental | Menus, popovers, dialogs, drawers and tooltips |
 | [`bm_toast_sheet`](libs/ui/bm_toast_sheet/) | Experimental | Stacked toasts and snapping sheets |
@@ -363,7 +365,7 @@
 | [`bm_timeline`](libs/ui/bm_timeline/) | App | Keyframes, easing curves and clips |
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Core | Animate moving destinations, shared controls, waves and local clocks |
-| [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Experimental | Draw and pick live controls on tilted layers and moving windows |
+| [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Core | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
 | [`bm_scale_motion`](libs/ui/bm_scale_motion/) | App | Continuous navigation from terrain to individual objects |
 | [`bm_threshold`](libs/ui/bm_threshold/) | Experimental | Registered terrain, streets, architecture and door details |
@@ -392,6 +394,9 @@
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
 | [`bm_light_table`](libs/ui/bm_light_table/) | Experimental | Browse drawing sets and inspect aligned images with a magnifier |
+| [`bm_trace_desk`](libs/ui/bm_trace_desk/) | Experimental | Calibrate scans, review assisted tracing and lift accepted marks into a building |
+| [`bm_photo_desk`](libs/ui/bm_photo_desk/) | Experimental | Compare measured elevations with photographs, inspect control errors and revisit a feature |
+| [`bm_viewpoint_desk`](libs/ui/bm_viewpoint_desk/) | Experimental | Link wireframes, floor plans, elevations and sections to calibrated photographs |
 | [`bm_blueprint_desk`](libs/ui/bm_blueprint_desk/) | Experimental | Edit measured floor plans, orbit an assembly and walk between saved views |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
@@ -400,6 +405,10 @@
 | [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
+| [`bm_drafting`](libs/ui/bm_drafting/) | Experimental | Inspect a wireframe, plan, elevation or cut section and project the same linework into a photograph |
+| [`bm_cutaway`](libs/ui/bm_cutaway/) | Experimental | Pick and ink moving technical drawings with hidden lines |
+| [`bm_fusion`](libs/ui/bm_fusion/) | Experimental | Compare magnetic confinement and pulsed power with linked schematic instruments |
+| [`bm_mechanisms`](libs/ui/bm_mechanisms/) | Experimental | Animate isometric mechanisms and miniature instruments |
 | [`bm_schematic_view`](libs/ui/bm_schematic_view/) | App | Interactive assembly drawings, motion studies and orbit paths |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
 | [`bm_relief`](libs/ui/bm_relief/) | App | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
@@ -423,7 +432,7 @@
 
 ## Graphics
 
-86 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+87 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -502,6 +511,7 @@
 | --- | --- | --- |
 | [`bm_scene`](libs/gpu/bm_scene/) | Experimental | Raymarching shader prelude and camera |
 | [`bm_scene3d`](libs/gpu/bm_scene3d/) | Core | 3D math, cameras and flight instruments |
+| [`bm_diorama`](libs/gpu/bm_diorama/) | Experimental | Textured 3D rooms with shadow maps, sections and depth picking |
 | [`bm_scene3d_gltf`](libs/gpu/bm_scene3d_gltf/) | Experimental | glTF and GLB scenes |
 | [`bm_camera_rig`](libs/gpu/bm_camera_rig/) | Experimental | Orbit, fly, follow and rail cameras |
 | [`bm_mesh_ops`](libs/gpu/bm_mesh_ops/) | Experimental | Subdivision, smoothing and decimation |
@@ -570,7 +580,7 @@
 | [`bm_drone`](libs/audio/bm_drone/) | Experimental | Dark ambient soundscapes |
 | [`bm_voice_fx`](libs/audio/bm_voice_fx/) | Experimental | Formants, intercoms, tape and Morse |
 | [`bm_made_voice`](libs/audio/bm_made_voice/) | Experimental | A synthetic voice that reads digits |
-| [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Experimental | Sounds of the ordinary controls: one small object under the hand, and the live mixer that plays it |
+| [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Core | Sounds of the ordinary controls: one small object under the hand, and the live mixer that plays it |
 
 ## Instruments
 
@@ -598,7 +608,7 @@
 
 ## Maps
 
-36 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+39 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -623,6 +633,9 @@
 | [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read PDF, DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
+| [`bm_survey_drawing`](libs/maps/bm_survey_drawing/) | Experimental | Build metric line drawings with labelled parts, source evidence, dimensions and section cuts |
+| [`bm_survey_photos`](libs/maps/bm_survey_photos/) | Experimental | Register photographs to a drawing, check cameras and track coverage by feature |
+| [`bm_multiview`](libs/maps/bm_multiview/) | Experimental | Import calibrated photographs, project a model and select complementary views |
 | [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Core | Station series, LiDAR and radar geometry |
 | [`bm_field_data`](libs/maps/bm_field_data/) | App | Radar volumes and station observations |
