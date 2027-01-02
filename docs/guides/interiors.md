@@ -19,6 +19,32 @@ Six rooms share the same drawing tools. Orbit the wireframe, choose a photograph
 
 Berlin, Alameda and Freiburg each have 16 camera positions. The other three rooms each have **one** panoramic station. Their six views face different directions from the same centre. Across the collection, 66 views come from 51 positions. The panoramas cannot produce stereo depth.
 
+## Check a drawing against depth
+
+[Play the Freiburg check](../web_blueprint_studio/interiors.html?room=freiburg&view=3&cell=360,245&tour=compare) · [Inspect twelve angles](../web_blueprint_studio/interiors.html?room=freiburg&view=3&sheet=compare&cell=360,245&angles=3d) · [Open a section](../web_blueprint_studio/interiors.html?room=freiburg&view=3&sheet=compare&cell=360,245&scope=part&row3d=1)
+
+1. Open [the display case](../web_blueprint_studio/interiors.html?room=freiburg&view=3&sheet=compare&cell=278,245). The centre of the crosshair is on the case. Switch between **Photo**, **Drawing**, **Depth** and **Offsets**. The white line in the row plot is the nearest drawn face. Teal follows the recorded returns.
+2. Move along the plot to [column 360 on row 245](../web_blueprint_studio/interiors.html?room=freiburg&view=3&sheet=compare&cell=360,245&show=photo). A striped object stands in front of the face. The recorded return is 143.2 mm closer along camera Z. Its perpendicular distance to the case is 74.0 mm. **Row in 3D** lifts both traces into the room. Drag to orbit, pick a trace, then press **Escape** to return to your crop.
+3. Choose **Follow point** and then **Angles**. Each crop spans 50 cm in a plane parallel to that sensor at the depth of the pin. Choose **Map in 3D** to see how the photographs relate to the drawing. Select a crop or camera plane to open it. The original point stays fixed until you release it or select a new sample.
+4. Compare views **15** and **05**. In 15 the observed depth agrees with the pin to about 3 mm, even though both cameras see the striped object in front of the drawn case. In 05 a divider intercepts the ray about 616 mm earlier. The orange dashed extension continues to the original pin. The filmstrip marks views where a projection is possible. A mark alone cannot establish visibility.
+
+**Read the two tests separately.** The large offset measures distance to a drawing plane. Negative means closer to the camera. **Z vs pin** compares a second depth image with the projected return from the first. It uses subpixel depth sampling and a half-step quantization allowance. A match is a consistency check. It cannot identify an object or certify the drawing.
+
+**Camera** switches between the whole exposure and the part on the selected ray. The bar covers every cell in that selection. The percentage uses only the tested cells. With the original drawing at ±25 mm, 2,087,245 of 3,164,744 tested samples agree across 16 exposures. Another 1,750,456 cells have no pair or are excluded. The worktops agree at about 86%, the display case at 75% and the chairs at 11%. The chair geometry is approximate. Worktop depth helped establish the drawing. These are overlapping views from one moving sensor.
+
+**How does it hold up across the recording?** We kept the drawing fixed and checked 1,594 more exposures at least one second from any original. Of the 297,408,461 comparable cells, 63.61% were within ±25 mm. On the worktops it was 85.07%, on the display case 72.10%, and on the chairs 8.96%. An object in front of a drawn face also counts as a nearer return. These percentages measure agreement along visible rays. They cannot identify the cause of each difference.
+
+| In Depth check | Action |
+| --- | --- |
+| Drag, Up and Down, comma and period | Sample a pixel, step one row or step one column. Shift with a step moves ten pixels. |
+| A and D, brackets, S | Change layer, adjust the review band or switch between camera and part counts. |
+| Enter, W | Lift or lower the row. In 3D, W toggles framing the room and framing all returns. |
+| P, G, Enter | Pin a return, compare the angles and switch between the contact sheet and the 3D camera map. |
+| Left and right | Step through cameras. A pin skips views outside its coverage. |
+| R, E | Replay the comparison or save the selected row as JSON. Return from the camera map before exporting. |
+
+The [survey recipe](https://github.com/voidfab/bloodmagic/tree/main/examples/interiors/recipe) explains how to supply a depth recording, repeat the measurement and export the traces as 3D CAD lines.
+
 ## Select a part on the original photograph
 
 [Play the bicycle](../web_blueprint_studio/interiors.html?room=berlin&view=10&tour=detail) · [Inspect a casting](../web_blueprint_studio/interiors.html?room=shop&view=4&sheet=calibration&xray=1) · [Unwrap the dome](../web_blueprint_studio/interiors.html?room=rotunda&view=3&sheet=calibration&xray=1)
@@ -60,6 +86,7 @@ Drafts stay with their rooms for this session. Save before reloading the page or
 | 1, 2 | Orbit the wireframe or show camera positions and their image planes. |
 | 3, 4 | Plan and section. Slide the cut with the brackets. **X** changes the section axis. |
 | 5, 6, 7 | Wipe, overlay and calibration. Move the wipe with the brackets. **D** switches to depth when available in calibration. |
+| 8 | Depth check on a room with registered depth. |
 | W, Enter | In calibration, toggle X-ray and open the selected part. Escape returns to the original image. |
 | Drag, Shift and drag, wheel or pinch | Turn, pan and zoom. **F** fits the drawing. |
 | Left or right | Change views. Hold Shift to change rooms. Page Up and Page Down also change rooms. |
