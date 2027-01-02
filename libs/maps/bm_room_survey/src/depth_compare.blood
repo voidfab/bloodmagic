@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT
+namespace bm_room_survey
+
+/// A cell describes one original registered depth pixel. Nearer and
+/// farther describe the return relative to the visible drawing. Neither
+/// alone proves a change in the object. A new object can hide an old one.
+@derive(Copy,Eq,Show,std.Json)
+pub enum DepthState { Empty, Unmodelled, Missing, Excluded, Boundary, Grazing, Nearer, Within, Farther }
+
+/// Jump thresholds are in metres and in fractions of the nearer depth.
+/// These are review controls, not a sensor accuracy specification.
+@derive(Copy,std.Json)
+pub struct DepthPolicy {
+    pub jump:f64=0.015
+    pub relative:f64=0.02
+    pub min_cosine:f64=0.20
+}
+
+pub fn DepthPolicy.valid(p:DepthPolicy) -> bool {
+    p.jump>=0.0 && p.jump<=10.0 && p.relative>=0.0 && p.relative<=1.0 && p.min_cosine>=0.0 && p.min_cosine<=1.0
+}
+
+@derive(Copy)
+struct Reading {
+    range:u16
+    link_depth:bool=false
+    link_face:bool=false
+    part:u16=0
+    drawn:f32=0.0
+    factor:f32=0.0
+    state:DepthState=.Empty
+}
+
+/// Axial depths in metres, measured from the camera along its forward
+/// axis. Offset is measured perpendicular to the local drawing plane.
+/// Positive means farther from the camera. It is absent at a gap, an
+/// ambiguous edge, a grazing angle, glass or a symbolic surface.
+@derive(Copy,std.Json)
+pub struct DepthSample {
+    pub part:u32
+    pub state:DepthState
+    pub measured:Option<f64>
+    pub predicted:Option<f64>
+    pub offset:Option<f64>
+}
+
+pub fn DepthSample.axial(s:DepthSample) -> Option<f64> {
+    .Some(s.measured?-s.predicted?)
+}
+
+/// A comparison stays in the original raster, before any display crop,
+/// resampling or zoom. Only the current camera's cells are needed.
+pub struct DepthSheet {
+    priv camera:bm_multiview.Frame
+    priv policy:DepthPolicy
+    priv cols:u64
+    priv rows:u64
+    priv step:f64
+    priv parts:u64
+    priv cells:Vec<Reading>
+}
+
+pub fn DepthSheet.width(s:DepthSheet) -> u64 {s.cols}
+pub fn DepthSheet.height(s:DepthSheet) -> u64 {s.rows}
+pub fn DepthSheet.spacing(s:DepthSheet) -> f64 {s.step}
+pub fn DepthSheet.frame(s:DepthSheet) -> bm_multiview.Frame {s.camera}
+
+fn jump_at(i:u64,j:u64,tags:[u32],raw:[u16],z:f64,step:f64,p:DepthPolicy) -> bool {
+    tags[i]!=tags[j] || depth_step(z,raw[j],step,p)
+}
+
+fn depth_step(z:f64,q:u16,step:f64,p:DepthPolicy) -> bool {
+    if q==0 {return true}
+    let a=q.to_f64()*step
+    abs(z-a)>std.f64.max(p.jump,p.relative*std.f64.min(z,a))
+}
+
+fn read_cell(g:DepthModel,i:u64,x:u64,y:u64,raw:[u16],step:f64,tags:[u32],z:[f32],
+    f:bm_multiview.Frame,policy:DepthPolicy) -> Reading {
+    let r=Reading {range:raw[i]}
+    let tag=tags[i]
+    if x>0 {
+        r.link_face=tag!=0 && tags[i-1]==tag
+        r.link_depth=r.range>0 && !depth_step(step*r.range.to_f64(),raw[i-1],step,policy)
+    }
+    if tag==0 {
+        if r.range>0 {r.state=.Unmodelled}
+        return r
+    }
+    let face=g.panels[tag.to_u64()-1]
+    r.part=face.part.to_u16()
+    r.drawn=1.0f32/z[i]
+    if r.range==0 {r.state=.Missing;return r}
+    if !face.compare {r.state=.Excluded;return r}
+    let k=f.lens.k
+    let w=k.width
+    let d=r.range.to_f64()*step
+    if x==0 || x+1>=w || y==0 || y+1>=k.height ||
+        jump_at(i,i-1,tags,raw,d,step,policy) || jump_at(i,i+1,tags,raw,d,step,policy) ||
+        jump_at(i,i-w,tags,raw,d,step,policy) || jump_at(i,i+w,tags,raw,d,step,policy) {
+        r.state=.Boundary
+        return r
+    }
+    // A unit change in axial depth follows the unnormalised ray. The
+    // dot product therefore converts axial separation to plane distance
+    // even off axis. Use the unit direction only for the grazing test.
+    let u=(x.to_f64()+0.5-k.cx)/k.fx
+    let v=(y.to_f64()+0.5-k.cy)/k.fy
+    let n=face.normal
+    let factor=abs(f.forward.dot(n)+u*f.right.dot(n)+v*f.down.dot(n))
+    if factor<=1e-10 || factor*factor<policy.min_cosine*policy.min_cosine*(1.0+u*u+v*v) {
+        r.state=.Grazing
+        return r
+    }
+    r.factor=factor.to_f32()
+    r.state=.Within
+    r
+}
+
+/// Compare a linear camera to its registered optical-axis depth, in
+/// metres. Zero depths stay missing. The nearest drawn face owns each
+/// sample, including where multiple surfaces overlap. Never use a
+/// corrected colour crop as a substitute for the original registration.
+pub fn DepthModel.compare(g:DepthModel,f:bm_multiview.Frame,z:bm_multiview.RangeImage,
+    policy:DepthPolicy=DepthPolicy {}) -> DepthSheet fails {Error} {
+    if g.panels.is_empty() {fail .Drawing}
+    if !z.valid() || !policy.valid() {fail .Image}
+    let .Some(q)=registered(f,z) else {fail .Camera}
+    let image=g.visible(q,z.w,z.h)?
+    let cells:Vec<Reading>=Vec.with_capacity(z.w*z.h)
+    for y in 0u64..z.h {
+        for x in 0u64..z.w {
+            let i=y*z.w+x
+            cells.push(read_cell(g,i,x,y,z.depth,z.step,image.hits,image.reciprocal,q,policy))
+        }
+    }
+    DepthSheet {camera:q,policy,cols:z.w,rows:z.h,step:z.step,parts:g.parts,cells:move cells}
+}
+
+fn Reading.delta(c:Reading,step:f64) -> f64 {
+    (c.range.to_f64()*step-c.drawn.to_f64())*c.factor.to_f64()
+}
+
+fn Reading.state_at(c:Reading,step:f64,band:f64) -> DepthState {
+    if c.state!=.Within {return c.state}
+    let d=c.delta(step)
+    // The band is closed on both ends. Decimal sensor steps such as
+    // 1950 * 0.001 differ from 2.0 - 0.050 by a few double-precision
+    // units after subtraction. Do not widen the band by a sensor step.
+    let edge=band+2.0e-15*c.drawn.to_f64()
+    if d< -edge {.Nearer} else if d>edge {.Farther} else {.Within}
+}
+
+fn band_ok(b:f64) -> bool {b>=0.0 && b<=10000.0}
+
+/// Return the category alone, for colouring large images.
+@inline(always)
+pub fn DepthSheet.classify(s:DepthSheet,x:u64,y:u64,band:f64=0.025) -> Option<DepthState> {
+    if x>=s.cols || y>=s.rows || !band_ok(band) {return .None}
+    .Some(s.cells[y*s.cols+x].state_at(s.step,band))
+}
+
+pub fn DepthSheet.sample(s:DepthSheet,x:u64,y:u64,band:f64=0.025) -> Option<DepthSample> {
+    if x>=s.cols || y>=s.rows || !band_ok(band) {return .None}
+    let v=s.cells[y*s.cols+x]
+    .Some(DepthSample {part:v.part.to_u32(),state:v.state_at(s.step,band),
+        measured:if v.range>0 {.Some(v.range.to_f64()*s.step)} else {.None},
+        predicted:if v.part>0 {.Some(v.drawn.to_f64())} else {.None},
+        offset:if v.state==.Within {.Some(v.delta(s.step))} else {.None}})
+}
+
+pub fn DepthSheet.position(s:DepthSheet,x:u64,y:u64,drawing:bool=false) -> Option<bm_spatial_pose.Vec3> {
+    let e=s.sample(x,y)?
+    let z=if drawing {e.predicted?} else {e.measured?}
+    s.camera.gate(bm_spatial_pose.Pixel.new(x.to_f64()+0.5,y.to_f64()+0.5),z)
+}

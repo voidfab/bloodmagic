@@ -2,6 +2,8 @@
 
 Open [Interiors](../../interiors.html) or [follow the reconstruction steps](../../../../examples/interiors/recipe/README.md). Each BMR1 file contains a drawing, camera poses, optics, working source images and corrected photographs. Freiburg also includes the registered depth planes. The BMI1 gallery index contains the same camera and drawing records and smaller contact images. Select a room to load its full file.
 
+[Play the Freiburg check](../../interiors.html?room=freiburg&view=3&cell=360,245&tour=compare) or [compare the same point across views](../../interiors.html?room=freiburg&view=3&sheet=compare&cell=360,245&angles=3d). Both use the existing 16-view file. The [sequence recipe](../../../../examples/interiors/recipe/README.md#check-a-recording-outside-the-chosen-views) covers the rest of the recording.
+
 | Record | Positions | Views | Basis for scale |
 |---|---:|---:|---|
 | [Berlin](berlin.bmr) | 16 | 16 | Assumed 2.04 m hall door |
