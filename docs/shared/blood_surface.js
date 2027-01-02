@@ -1,6 +1,7 @@
 // Generic Blood surface ABI. The module owns its state, input mapping and RGBA pixels.
 let canvas = globalThis.document?.querySelector("canvas[data-blood]");
-const status = globalThis.document?.querySelector("[role=status]");
+// A page without a status line opens all the same. This one stays out of the page until a failure needs it.
+const status = globalThis.document?.querySelector("[role=status]") ?? globalThis.document?.createElement("p");
 const encoder = new TextEncoder();
 const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
@@ -1347,6 +1348,7 @@ function failed(error) {
     e.textContent = text;
     return parent.appendChild(e);
   };
+  if (!status.isConnected) { status.role = "status"; canvas.after(status); }
   status.hidden = false;
   status.ariaLive = "off";
   status.replaceChildren();
