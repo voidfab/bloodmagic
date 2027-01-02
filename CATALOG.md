@@ -1,6 +1,6 @@
 # Package catalog
 
-510 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+511 libraries and 33 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -288,7 +288,7 @@
 
 ## Interface
 
-115 packages in `libs/ui`: components, editors, charts and complete workspaces.
+116 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -365,6 +365,7 @@
 | [`bm_timeline`](libs/ui/bm_timeline/) | App | Keyframes, easing curves and clips |
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Core | Animate moving destinations, shared controls, waves and local clocks |
+| [`bm_opening`](libs/ui/bm_opening/) | Core | Small line drawings that a page shows before its module runs |
 | [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Core | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
 | [`bm_scale_motion`](libs/ui/bm_scale_motion/) | App | Continuous navigation from terrain to individual objects |
@@ -690,7 +691,7 @@
 
 ## Integration and tools
 
-34 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+35 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -727,6 +728,7 @@
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |
 | [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
 | [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
+| [`bm_opening_data`](tools/bm_opening_data/) | Tool | Draw the main lines of a first picture for the time before its module runs |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
 | [`bm_mesh_light`](tools/bm_mesh_light/) | Tool | Thin a finished mesh to what its picture needs and pack it for a page |
 | [`bm_cloth_shapes`](tools/bm_cloth_shapes/) | Tool | Turn a simulated round of cloth into a few shapes to mix and pack them for a page |
