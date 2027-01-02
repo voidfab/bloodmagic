@@ -41,3 +41,7 @@ s.turn(mut d,id,ends,16,4)
 ```
 
 The two calls are independent. `shell` adds the wrap and leaves the ends open. `turn` adds the rim strokes and four ribs. Use further radius steps at the same axial distance for flanges or a hollow end cap. See the [machine shop](../../../examples/interiors/src/shop.blood).
+
+## Shelves and stairs
+
+`Casework.draw` and `Flight.draw` draw unfilled wire by default. Pass `finish:.Some(.Plain)` to include the cabinet back, lower doors, shelf boards and uprights, or the flight's treads, risers and rail posts, as surfaces. These hide geometry behind them and contribute actual profiles to sections. The space between the boards remains open. Model the supporting wall below a flight separately if it is known.
