@@ -11,7 +11,7 @@ Choose **Play tour** or press **T**. Pause with Space, step between the seven st
 1. Open **Catalog** with **2**. The initial 25-parsec sample contains 427 planets around 254 hosts. Drag to rotate, Shift-drag to pan and scroll or pinch to zoom. Select a host to read its distance and coordinates.
 2. Press **/** and type `trappist1e`. Choose **TRAPPIST-1 e**. Search can expand the distance range and clear filters to reveal a result. Choose **Open system** or press **3**.
 3. Choose **Run orbits** to advance model time. Drag the time slider or use **Rewind** to return to the start. Select a planet on the lower strip to read its period, radius and other available measurements.
-4. Choose **Compare size** or press **C**. Both disks use the same radius scale. The colors are illustrative. Use the arrows to compare another planet. Press **C** again to return to the orbits.
+4. Choose **Compare size** or press **C**. Both disks use the same radius scale. The colors are illustrative. Use the arrows to compare another planet. The thin ring around the planet is the outline of Earth. Press **C** again to return to the orbits. The map flies between the two in about a second. Press **C** on the way to turn round, or touch anything else to skip the flight. With reduced motion the view changes at once.
 5. Open **Export** with **E** to save the image or data. A public share link records the camera, filters and selection. For a private catalog, sharing is disabled.
 
 **1**, **2** and **3** select Spiral, Catalog and System. **H** resets the camera. **L** opens view options. Tab and Shift-Tab move focus, Enter activates a control and Escape closes a panel. On smaller screens choose a control below the strip to open the corresponding panel. **?** lists shortcuts.
@@ -31,7 +31,7 @@ The discovery chart describes a sample selected by distance, available coordinat
 The system uses a common clock, aligned orbital planes and illustrative starting phases. It solves [Kepler’s equation](https://ssd.jpl.nasa.gov/planets/approx_pos.html) for each modeled orbit. The view cannot predict a transit or show the sky at a particular date.
 
 - A solid ellipse needs a usable semimajor axis and an eccentricity below one. Motion also needs a period. Dashed rings mark distances when shape information is missing or the discovery method can report a projected separation, including imaging and microlensing.
-- **Compress AU** applies a square-root distance scale. Switch it off for linear spacing. The star and planet symbols are enlarged. The temperate band is a simple luminosity estimate. It says nothing about an atmosphere or surface conditions.
+- **Compress AU** applies a square-root distance scale. Switch it off for linear spacing. The star and planet symbols are enlarged. Each planet is lit by its star and casts a shadow away from it on the orbital plane. The length and width of the shadow are illustrative. The temperate band is a simple luminosity estimate. It says nothing about an atmosphere or surface conditions.
 - An asterisk marks an archive calculation. A dash indicates an unavailable quantity. Upper and lower bounds remain limits. They do not supply a radius for the size comparison or an orbital element for a model. A minimum mass and a mass estimated from radius have distinct labels.
 
 ## Bring a catalog
@@ -80,6 +80,8 @@ blood run bm_planet_data.main -- --check
 Data from the [NASA Exoplanet Archive](https://exoplanetarchive.ipac.caltech.edu/docs/acknowledge.html), operated by Caltech under contract with NASA through its Exoplanet Exploration Program. See [Christiansen et al. (2025)](https://doi.org/10.3847/PSJ/ade3c2) and the [Planetary Systems Composite Parameters table](https://doi.org/10.26133/NEA13).
 
 The 28 December 2026 snapshot contains 6,460 planet records grouped under 4,849 host names with positive distance and both coordinate pairs. The composite table can combine results from different studies and [calculated estimates](https://exoplanetarchive.ipac.caltech.edu/docs/pscp_calc.html). Consult the [archive column definitions](https://exoplanetarchive.ipac.caltech.edu/docs/API_PS_columns.html) for units, limits and provenance.
+
+The coasts on Earth in the size comparison come from [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/), 1:50 million, in the public domain. They are simplified to about 0.2 degrees, and small islands are left out.
 
 The following query retrieves a fresh table. The archive evolves, so the latest result can differ from the bundled snapshot.
 

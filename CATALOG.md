@@ -1,6 +1,6 @@
 # Package catalog
 
-513 libraries and 33 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+514 libraries and 33 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -550,7 +550,7 @@
 
 ## Audio
 
-29 packages in `libs/audio`: capture, processing, metering and synthesis.
+30 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -563,6 +563,7 @@
 | [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |
+| [`bm_reactor_score`](libs/audio/bm_reactor_score/) | Experimental | Music and strikes for the three fusion machines |
 | [`bm_audio_reverb`](libs/audio/bm_audio_reverb/) | Experimental | Feedback-delay-network reverb |
 | [`bm_audio_vqe`](libs/audio/bm_audio_vqe/) | Experimental | Echo cancellation, beamforming and voice enhancement |
 | [`bm_audio_spectral`](libs/audio/bm_audio_spectral/) | Experimental | Mel features, pitch and formants |
