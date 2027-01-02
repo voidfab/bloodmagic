@@ -55,7 +55,10 @@ blood build --release interiors.main -o ./interiors
 ./interiors --open flat.bmr --query 'view=1&sheet=wipe'
 ./interiors --export flat.bmr flat.dxf
 ./interiors --export flat.bmr flat.obj
+./interiors --export flat.bmr plan.dxf z 1.25 profile
 ```
+
+The last command takes a horizontal profile 1.25 m above the local origin. Replace `profile` with `low` or `high` to keep one side. Use `x` or `y` for a vertical section. The coordinates stay in 3D.
 
 Edit `drawing.json`, `survey.json` and the numbered images before assembling. Supply poses and camera calibrations in the same frame as the drawing. The [worked recipe](https://github.com/voidfab/bloodmagic/tree/main/examples/interiors/recipe) covers COLMAP files, spherical photographs, RGB-D timestamps and raw depth. A known dimension can replace an assumed scale with `--measure`. Check a second dimension before using a drawing for measurement.
 

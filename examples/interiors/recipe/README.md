@@ -83,7 +83,11 @@ samples=docs/web_blueprint_studio/samples/interiors
 ./interiors --contacts revised.bmr review.png
 ./interiors --export revised.bmr revised.dxf
 ./interiors --export revised.bmr revised.obj
+./interiors --export revised.bmr plan.dxf z 1.25 profile
+./interiors --export revised.bmr left.obj x 0 low
 ```
+
+A full export writes the visible drawing edges grouped by part. The optional three arguments select an axis, a position in local metres and what to keep. `low` keeps the side at smaller coordinates, `high` keeps the side at larger coordinates and `profile` keeps the newly cut edges alone. The cut remains in place in 3D. A box contributes its cut perimeter and a face contributes the segment intersected by the plane. Loose strokes do not give a closed section.
 
 Choose a **new** folder. Edit these files between unpacking and assembling.
 
