@@ -4,6 +4,8 @@
 
 A recessed entrance looks flush with the wall in a front elevation. Compare the same door in section and in two registered photographs to see how far it sits behind the fins. The wireframe, elevations and camera views share one drawing in metres. The model contains only the exterior. Empty space inside the perimeter means the interior is unknown.
 
+For indoor examples, explore [six other buildings](./interiors.md) with fisheye photographs, panoramic views and RGB-D recordings.
+
 ## Follow a single detail
 
 1. Open [D01](../web_blueprint_studio/viewpoints.html?detail=D01&focus=1). Drag the drawing to look behind the fins. Use **F** to fit the building.
