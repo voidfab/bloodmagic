@@ -418,17 +418,25 @@ async function run() {
   const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
   if ([...deferred].some(i => i >= 64 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
-  // A page may show the main lines of its first picture while its files arrive. It gives their size.
+  // A page may show the main lines of its first picture while its files arrive. It gives their size, or the sizes
+  // for each address that has such a picture. A template in it holds what only its own address shows.
   const opening = document.querySelector("[data-opening]");
+  let sizes = {};
+  try { sizes = JSON.parse(opening?.dataset.opening ?? "{}"); } catch {}
+  if (sizes > 0) sizes = { "": sizes };
+  const plain = Object.hasOwn(sizes, query);
   let arrived = 0;
   const heard = opening && ((received, size, chunk) => {
     try {
-      const share = Math.min(1, (arrived += chunk.length) / opening.dataset.opening);
+      const share = Math.min(1, (arrived += chunk.length) / (sizes[query] ?? sizes[""]));
       opening.style.setProperty("--share", share);
       if (share === 1) opening.dataset.arrived = "";
     } catch {} // The files come first.
   });
-  if (opening && !query) opening.dataset.plain = "";
+  if (plain) {
+    for (const t of opening.querySelectorAll("template")) if (t.dataset.address === query) t.replaceWith(t.content);
+    opening.dataset.plain = query;
+  }
   const load = i => i < paths.length ? need(sources[i], heard) : read(sources[i]).catch(() => empty);
   // Start one declared whole file alongside the module for an exact page URL.
   // Blood still requests the slot. A different first view cancels the read.
@@ -530,6 +538,7 @@ async function run() {
           if (pending.get(i) === task) send(prefix, (p, n) => api.supply_prefix(id, i, p, n));
         }, (received, total, chunk) => {
           last = performance.now();
+          if (first) heard?.(received, total, chunk);
           // A module may use the start of a file while the rest is on its way.
           if (pending.get(i) === task && !range) api.supply_part && send(chunk, (p, n) => api.supply_part(id, i, received - n, p, n));
           if (pending.get(i) === task) api.file_progress?.(id, i, received, total);
@@ -1277,7 +1286,8 @@ async function run() {
       if (api.read_spec) syncRead();
       if (api.image_size) decodeImage();
       if (!api.present) present(buffer, length);
-      if (!status.hidden) {
+      // What a page shows first may need a file that the module itself asks for. The main lines stay until it is here.
+      if (!status.hidden && !(plain && pending.has(hint))) {
         status.hidden = true;
         document.body.dataset.ready = "";
         if (live?.dataset.opened) live.textContent = live.dataset.opened;
