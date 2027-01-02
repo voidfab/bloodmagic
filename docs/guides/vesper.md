@@ -94,6 +94,20 @@ The native `--book` command makes a 96-page PDF. Click the cover, a title or a s
 
 The printed link embeds a compact hand, settings and rhythm with a checksum. The score is readable by anyone who has the page. A bad checksum leaves the desk unchanged. The printed version starts at the beginning, paused, with a **Play score** button. The direct shortcut `?leaf=51` opens the edition's original Stolas arrangement. A standard composition link can also retain the current play position.
 
+### Make a deck
+
+The native command `./vesper --cards six.pdf` makes the six settings after Lovecraft on one double-sided A4 sheet. Choose **landscape**, **actual size** and **flip on short edge**. Check that the reference line measures one inch or 25.4 mm. Hold the sheet to a light to check registration, then cut on the marks. Each card is 2.5 × 3.5 inches. Both sides are clickable in a PDF viewer. Scan the reverse with a phone to hear or change the score.
+
+```sh
+./vesper --cards six.pdf --paper letter
+./vesper --cards pair.pdf --leaves 19,20
+./vesper --query '?god=dagon&bpm=75' --cards variation.pdf --leaves 0,92,51,9
+```
+
+Choose one to six book pages from 5 through 96, in front reading order. Repeats print additional copies. Zero puts the current desk on a card. With `--query` alone, the sheet has just that card. To include a drawing of your own, start with a composition link from Export. Pass the part starting with `?` or `#score=` in quotes. Anyone holding a copy can open that drawing.
+
+[TrimGrid](https://github.com/voidfab/bloodmagic/blob/main/libs/ui/bm_folio/src/trim.blood) calculates the cut and bleed rectangles for both faces. [Vesper's cards](https://github.com/voidfab/bloodmagic/blob/main/examples/vesper_scene/src/cards.blood) use the same drawing, score and link generator as the book.
+
 ### Run or export from the workspace
 
 ```sh
