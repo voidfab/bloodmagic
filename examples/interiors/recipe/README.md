@@ -103,3 +103,21 @@ The pose stores the world position of the optical centre and a unit quaternion `
 For an assumed scale, measure the exact reference named on the source card. Pass that length in metres as the middle argument to `--measure input.bmr length output.bmr`. This changes all coordinates together. A second, independent distance is a better test than rechecking the one used to set scale.
 
 To publish a collection, use `--index rooms.bmi berlin.bmr alameda.bmr`. Keep each companion beside the index under its survey key plus `.bmr`. Rebuild the index after changing any companion. The portable files retain scale and evidence. The CAD exports carry linework only.
+
+## Trace a feature and review it
+
+Take two controls from the split-level drawing. The following commands run the same key actions as **Keep point**, **Next check**, **Keep point**, **Frame line**. Choose new output paths for each run.
+
+```sh
+blood build --release interiors.main -o ./interiors
+./interiors --quiet --query 'room=alameda&check=2' --key k --key c --key k --key h --save-copy rail.bmr --view rail.png
+./interiors --open rail.bmr --key h
+./interiors --open rail.bmr --query 'tour=trace' --width 1920 --height 1080 --tour-mp4 review.mp4
+./interiors --unpack rail.bmr rail-files
+./interiors --export rail.bmr rail.dxf
+./interiors --export rail.bmr rail.obj
+```
+
+The last stroke in `rail-files/drawing.json` connects the gate post to the landing. The last two landmarks in `survey.json` contain the fitting pixels and a reference to the original control and check, counted from one. The line is about 2.378 m at the example scale. The geometry exports include the new stroke. Keep the BMR1 or the unpacked source folder to preserve the photographs and observations. Recording a replay requires FFmpeg.
+
+To reproduce this with your own room, press **P** and mark one end in two calibrated photographs from different positions. Optionally pick a third view as a check, then keep that point. Repeat for the other end. On a single panorama the floor is the constraint, so mark only points at the entrance level. On registered depth images choose valid returns on the same physical surface. Look for depth discontinuities at silhouettes before accepting an edge.
