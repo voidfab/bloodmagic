@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: MIT
+namespace bm_cv_color_hdr
+
+// IEEE-754 binary32 exponent-mantissa log2-spaced LUT geometry:
+// 32 octaves [2^-16, 2^16] x 128 linear sub-steps per octave + endpoint = 4097 entries.
+pub const TONEMAP_LUT_LEN: u64 = 4097u64
+pub const TONEMAP_SRGB_LUT_LEN: u64 = 4097u64
+pub const TONEMAP_LUT_MIN_LOG2: f32 = -16.0f32
+pub const TONEMAP_LUT_MAX_LOG2: f32 = 16.0f32
+
+priv const LUT_MIN_BITS: u32 = 0x3780_0000u32
+priv const LUT_MAX_BITS: u32 = 0x4780_0000u32
+priv const LUT_INV_MIN_X: f32 = 65536.0f32
+priv const LUT_INV_FRAC_STEP: f32 = 0.0000152587890625f32
+priv const LUT_LAST_IDX: u64 = 4096u64
+priv const SRGB_LUT_SCALE: f32 = 4096.0f32
+priv const FAST_MAX_EXPOSURE_EV: f64 = 30.0f64
+priv const FAST_AGX_CONTRAST: f64 = 1.35f64
+priv const FAST_AGX_MID_PIVOT: f64 = 0.55f64
+
+pub struct ToneMapLut {
+    pub op: ToneMapOp,
+    pub lut_size: u64,
+    pub min_log2: f32,
+    pub max_log2: f32,
+    pub curve_lut: Vec<f32>,
+    pub srgb_lut: Vec<f32>,
+}
+
+priv fn fast_agx_sigmoid_f64(x: f64) -> f64 {
+    if x <= 0.0f64 {
+        return 0.0f64
+    }
+    let xp = std.f64.pow(x, FAST_AGX_CONTRAST)
+    let mp = std.f64.pow(FAST_AGX_MID_PIVOT, FAST_AGX_CONTRAST)
+    xp / (xp + mp)
+}
+
+priv fn fast_srgb_oetf_f64(c: f64) -> f64 {
+    if c <= 0.0f64 {
+        0.0f64
+    } else if c >= 1.0f64 {
+        1.0f64
+    } else if c <= 0.0031308f64 {
+        12.92f64 * c
+    } else {
+        1.055f64 * std.f64.pow(c, 1.0f64 / 2.4f64) - 0.055f64
+    }
+}
+
+pub fn ToneMapLut.new(op: ToneMapOp) -> ToneMapLut {
+    let curve: Vec<f32> = Vec.with_capacity<f32>(TONEMAP_LUT_LEN)
+    for i in 0u64..TONEMAP_LUT_LEN {
+        let bits = LUT_MIN_BITS + (i.to_u32() << 16u32)
+        let x = std.f32.from_bits(bits).to_f64()
+        let y = match op {
+            .AgxPunchy => fast_agx_sigmoid_f64(x).to_f32(),
+            _ => match tonemap_rgb_pixel(Rgb { r: x, g: x, b: x }, 0.0f64, op) {
+                .Ok(c) => c.r.to_f32(),
+                .Err(_) => 0.0f32,
+            },
+        }
+        curve.push(y)
+    }
+    let srgb: Vec<f32> = Vec.with_capacity<f32>(TONEMAP_SRGB_LUT_LEN)
+    for i in 0u64..TONEMAP_SRGB_LUT_LEN {
+        let lin = i.to_f64() / 4096.0f64
+        srgb.push(fast_srgb_oetf_f64(lin).to_f32())
+    }
+    ToneMapLut {
+        op: op,
+        lut_size: TONEMAP_LUT_LEN,
+        min_log2: TONEMAP_LUT_MIN_LOG2,
+        max_log2: TONEMAP_LUT_MAX_LOG2,
+        curve_lut: curve,
+        srgb_lut: srgb,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_log2_curve(table: [f32], x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    let bits = std.f32.to_bits(x)
+    if bits < LUT_MIN_BITS {
+        return x * LUT_INV_MIN_X * table[0u64]
+    }
+    if bits >= LUT_MAX_BITS {
+        return table[LUT_LAST_IDX]
+    }
+    let rel = bits - LUT_MIN_BITS
+    let idx = (rel >> 16u32).to_u64()
+    let frac = (rel & 0xFFFFu32).to_f32() * LUT_INV_FRAC_STEP
+    let y0 = table[idx]
+    y0 + (table[idx + 1u64] - y0) * frac
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_srgb_oetf(table: [f32], y: f32) -> f32 {
+    if y <= 0.0f32 {
+        return 0.0f32
+    }
+    if y >= 1.0f32 {
+        return 1.0f32
+    }
+    let pos = y * SRGB_LUT_SCALE
+    let idx = pos.to_u64()
+    if idx >= LUT_LAST_IDX {
+        return 1.0f32
+    }
+    let frac = pos - idx.to_f32()
+    let v0 = table[idx]
+    v0 + (table[idx + 1u64] - v0) * frac
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_agx_punchy_lut(curve: [f32], srgb: [f32], r: f32, g: f32, b: f32) -> [f32; 3] {
+    let ir = 0.84236416f32 * r + 0.07842290f32 * g + 0.07921294f32 * b
+    let ig = 0.04232981f32 * r + 0.87850114f32 * g + 0.07916906f32 * b
+    let ib = 0.04237768f32 * r + 0.07843735f32 * g + 0.87918497f32 * b
+
+    let sr = lookup_log2_curve(curve, ir)
+    let sg = lookup_log2_curve(curve, ig)
+    let sb = lookup_log2_curve(curve, ib)
+
+    let or = 1.19704227f32 * sr - 0.09801725f32 * sg - 0.09902501f32 * sb
+    let og = -0.05290407f32 * sr + 1.15186052f32 * sg - 0.09895645f32 * sb
+    let ob = -0.05297886f32 * sr - 0.09803982f32 * sg + 1.15101868f32 * sb
+
+    let lum = 0.2126729f32 * or + 0.7151522f32 * og + 0.0721750f32 * ob
+    let pr = std.f32.clamp(lum + 1.25f32 * (or - lum), 0.0f32, 1.0f32)
+    let pg = std.f32.clamp(lum + 1.25f32 * (og - lum), 0.0f32, 1.0f32)
+    let pb = std.f32.clamp(lum + 1.25f32 * (ob - lum), 0.0f32, 1.0f32)
+
+    [
+        lookup_srgb_oetf(srgb, pr),
+        lookup_srgb_oetf(srgb, pg),
+        lookup_srgb_oetf(srgb, pb),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ToneMapLut.eval_scalar(lut: ToneMapLut, x: f32) -> f32 {
+    if lut.curve_lut.len() < TONEMAP_LUT_LEN {
+        return 0.0f32
+    }
+    if lut.op == .AgxPunchy {
+        if lut.srgb_lut.len() < TONEMAP_SRGB_LUT_LEN {
+            return 0.0f32
+        }
+        let s = lookup_log2_curve(lut.curve_lut.view_of(), x)
+        return lookup_srgb_oetf(lut.srgb_lut.view_of(), std.f32.clamp(s, 0.0f32, 1.0f32))
+    }
+    lookup_log2_curve(lut.curve_lut.view_of(), x)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ToneMapLut.eval_rgb(lut: ToneMapLut, r: f32, g: f32, b: f32) -> [f32; 3] {
+    if lut.curve_lut.len() < TONEMAP_LUT_LEN {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let curve = lut.curve_lut.view_of()
+    if lut.op == .AgxPunchy {
+        if lut.srgb_lut.len() < TONEMAP_SRGB_LUT_LEN {
+            return [0.0f32, 0.0f32, 0.0f32]
+        }
+        return eval_agx_punchy_lut(curve, lut.srgb_lut.view_of(), r, g, b)
+    }
+    [
+        lookup_log2_curve(curve, r),
+        lookup_log2_curve(curve, g),
+        lookup_log2_curve(curve, b),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_hdr_rgb_buffer(src: [f32]) -> Result<u64, ColorHdrError> {
+    let n = src.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n % 3u64 != 0u64 {
+        return .Err(.DimensionMismatch)
+    }
+    let pixels = n / 3u64
+    if pixels > MAX_IMAGE_PIXELS {
+        return .Err(.ImageTooLarge)
+    }
+    for i in 0u64..n {
+        let v = src[i]
+        if !(v >= 0.0f32 && v <= std.f32.MAX) {
+            if !std.f32.is_finite(v) {
+                return .Err(.NonFiniteInput)
+            }
+            return .Err(.NegativeRadiance)
+        }
+    }
+    .Ok(pixels)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_gain_rgb(exposure_ev: f64, wb_gain: [f32; 3]) -> Result<[f32; 3], ColorHdrError> {
+    if !std.f64.is_finite(exposure_ev) || std.f64.abs(exposure_ev) > FAST_MAX_EXPOSURE_EV {
+        return .Err(.InvalidParameter)
+    }
+    for k in 0u64..3u64 {
+        if !std.f32.is_finite(wb_gain[k]) || wb_gain[k] < 0.0f32 {
+            return .Err(.InvalidParameter)
+        }
+    }
+    let exp_gain = std.f64.pow(2.0f64, exposure_ev)
+    let gr = (wb_gain[0].to_f64() * exp_gain).to_f32()
+    let gg = (wb_gain[1].to_f64() * exp_gain).to_f32()
+    let gb = (wb_gain[2].to_f64() * exp_gain).to_f32()
+    if !std.f32.is_finite(gr) || !std.f32.is_finite(gg) || !std.f32.is_finite(gb) {
+        return .Err(.InvalidParameter)
+    }
+    .Ok([gr, gg, gb])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn apply_exposure_wb_simd_into(
+    hdr_rgb: Vec<f32>,
+    mut out_rgb: Vec<f32>,
+    exposure_ev: f64,
+    wb_gain: [f32; 3],
+) -> Result<u64, ColorHdrError> {
+    let src = hdr_rgb.view_of()
+    let pixels = validate_hdr_rgb_buffer(src)?
+    if out_rgb.len() != src.len() {
+        return .Err(.DimensionMismatch)
+    }
+    let gains = compute_gain_rgb(exposure_ev, wb_gain)?
+    let gr = gains[0]
+    let gg = gains[1]
+    let gb = gains[2]
+    let vg0 = std.simd.f32x4.from_array([gr, gg, gb, gr])
+    let vg1 = std.simd.f32x4.from_array([gg, gb, gr, gg])
+    let vg2 = std.simd.f32x4.from_array([gb, gr, gg, gb])
+
+    let dst = out_rgb.view_of_mut()
+    let groups = pixels / 4u64
+    let base: u64 = 0u64
+    for _g in 0u64..groups {
+        let v0 = std.simd.f32x4.load_slice(src, base) * vg0
+        let v1 = std.simd.f32x4.load_slice(src, base + 4u64) * vg1
+        let v2 = std.simd.f32x4.load_slice(src, base + 8u64) * vg2
+        std.simd.f32x4.store_slice(v0, mut dst, base)
+        std.simd.f32x4.store_slice(v1, mut dst, base + 4u64)
+        std.simd.f32x4.store_slice(v2, mut dst, base + 8u64)
+        base = base + 12u64
+    }
+    for p in (groups * 4u64)..pixels {
+        let off = p * 3u64
+        dst[off] = src[off] * gr
+        dst[off + 1u64] = src[off + 1u64] * gg
+        dst[off + 2u64] = src[off + 2u64] * gb
+    }
+    .Ok(pixels)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn tonemap_hdr_lut_into(
+    hdr_rgb: Vec<f32>,
+    mut out_srgb: Vec<f32>,
+    exposure_ev: f64,
+    wb_gain: [f32; 3],
+    lut: ToneMapLut,
+) -> Result<u64, ColorHdrError> {
+    if lut.curve_lut.len() < TONEMAP_LUT_LEN || lut.srgb_lut.len() < TONEMAP_SRGB_LUT_LEN {
+        return .Err(.InvalidParameter)
+    }
+    let src = hdr_rgb.view_of()
+    let pixels = validate_hdr_rgb_buffer(src)?
+    if out_srgb.len() != src.len() {
+        return .Err(.DimensionMismatch)
+    }
+    let gains = compute_gain_rgb(exposure_ev, wb_gain)?
+    let gr = gains[0]
+    let gg = gains[1]
+    let gb = gains[2]
+    let vg0 = std.simd.f32x4.from_array([gr, gg, gb, gr])
+    let vg1 = std.simd.f32x4.from_array([gg, gb, gr, gg])
+    let vg2 = std.simd.f32x4.from_array([gb, gr, gg, gb])
+
+    let curve = lut.curve_lut.view_of()
+    let dst = out_srgb.view_of_mut()
+    let groups = pixels / 4u64
+    let base: u64 = 0u64
+
+    if lut.op == .AgxPunchy {
+        let srgb = lut.srgb_lut.view_of()
+        for _g in 0u64..groups {
+            let v0 = std.simd.f32x4.load_slice(src, base) * vg0
+            let v1 = std.simd.f32x4.load_slice(src, base + 4u64) * vg1
+            let v2 = std.simd.f32x4.load_slice(src, base + 8u64) * vg2
+
+            let p0 = eval_agx_punchy_lut(
+                curve, srgb,
+                std.simd.f32x4.lane(v0, 0u64),
+                std.simd.f32x4.lane(v0, 1u64),
+                std.simd.f32x4.lane(v0, 2u64),
+            )
+            let p1 = eval_agx_punchy_lut(
+                curve, srgb,
+                std.simd.f32x4.lane(v0, 3u64),
+                std.simd.f32x4.lane(v1, 0u64),
+                std.simd.f32x4.lane(v1, 1u64),
+            )
+            let p2 = eval_agx_punchy_lut(
+                curve, srgb,
+                std.simd.f32x4.lane(v1, 2u64),
+                std.simd.f32x4.lane(v1, 3u64),
+                std.simd.f32x4.lane(v2, 0u64),
+            )
+            let p3 = eval_agx_punchy_lut(
+                curve, srgb,
+                std.simd.f32x4.lane(v2, 1u64),
+                std.simd.f32x4.lane(v2, 2u64),
+                std.simd.f32x4.lane(v2, 3u64),
+            )
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([p0[0], p0[1], p0[2], p1[0]]), mut dst, base)
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([p1[1], p1[2], p2[0], p2[1]]), mut dst, base + 4u64)
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([p2[2], p3[0], p3[1], p3[2]]), mut dst, base + 8u64)
+            base = base + 12u64
+        }
+        for p in (groups * 4u64)..pixels {
+            let off = p * 3u64
+            let rgb = eval_agx_punchy_lut(curve, srgb, src[off] * gr, src[off + 1u64] * gg, src[off + 2u64] * gb)
+            dst[off] = rgb[0]
+            dst[off + 1u64] = rgb[1]
+            dst[off + 2u64] = rgb[2]
+        }
+    } else {
+        for _g in 0u64..groups {
+            let v0 = std.simd.f32x4.load_slice(src, base) * vg0
+            let v1 = std.simd.f32x4.load_slice(src, base + 4u64) * vg1
+            let v2 = std.simd.f32x4.load_slice(src, base + 8u64) * vg2
+
+            let o0 = std.simd.f32x4.from_array([
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v0, 0u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v0, 1u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v0, 2u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v0, 3u64)),
+            ])
+            let o1 = std.simd.f32x4.from_array([
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v1, 0u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v1, 1u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v1, 2u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v1, 3u64)),
+            ])
+            let o2 = std.simd.f32x4.from_array([
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v2, 0u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v2, 1u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v2, 2u64)),
+                lookup_log2_curve(curve, std.simd.f32x4.lane(v2, 3u64)),
+            ])
+            std.simd.f32x4.store_slice(o0, mut dst, base)
+            std.simd.f32x4.store_slice(o1, mut dst, base + 4u64)
+            std.simd.f32x4.store_slice(o2, mut dst, base + 8u64)
+            base = base + 12u64
+        }
+        for p in (groups * 4u64)..pixels {
+            let off = p * 3u64
+            dst[off] = lookup_log2_curve(curve, src[off] * gr)
+            dst[off + 1u64] = lookup_log2_curve(curve, src[off + 1u64] * gg)
+            dst[off + 2u64] = lookup_log2_curve(curve, src[off + 2u64] * gb)
+        }
+    }
+    .Ok(pixels)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn tonemap_hdr_fast_into(
+    hdr_rgb: Vec<f32>,
+    mut out_srgb: Vec<f32>,
+    exposure_ev: f64,
+    lut: ToneMapLut,
+) -> Result<u64, ColorHdrError> {
+    tonemap_hdr_lut_into(hdr_rgb, mut out_srgb, exposure_ev, [1.0f32, 1.0f32, 1.0f32], lut)
+}

@@ -2,6 +2,8 @@
 
 [Trace St. Croix](../web_blueprint_studio/desk.html?view=trace) · [Play the tour](../web_blueprint_studio/desk.html?view=trace&tour=1) · [Trace Independence Hall](../web_blueprint_studio/desk.html?view=hall)
 
+Compare the [south elevation and photographs in Fieldbook](./fieldbook.md) to check a detail against another source.
+
 ## Try it with your own plans
 
 1. Open [Blueprint Desk](../web_blueprint_studio/desk.html). Drop a scan or PDF, choose the page and import it as a reference. Add other storeys as separate levels. Start **Assisted trace** in the File menu or press **6**. Each candidate begins as pending.
