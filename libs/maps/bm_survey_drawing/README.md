@@ -25,3 +25,19 @@ A `Facet` is a two-sided surface behind the strokes. `Drawing.facet` accepts fou
 `Drawing.shell` revolves a radius and height profile. Supply the same angles as `turn` for a continuous surface behind selected ink lines. Facets take part in bounds, picking and occlusion. Interior triangulation stays invisible. Use explicit lines for the edges you want in the uncut drawing or wire export. A cut adds the intersection of the cutting plane with the patch in both the screen drawing and the exported section. A thin surface has no thickness to hatch.
 
 Older drawings load with an empty facet list.
+
+## Free curves and shafts
+
+Use `Drawing.cubic` for a Bézier stroke. The chord count is explicit so the same curve has the same segments in a photograph, a cut and a CAD export. A degenerate chord rejects the whole stroke.
+
+To revolve a profile on a pipe, wheel or tilted shaft, take `Spindle.between(a,b)`. Its origin is `a`. Positive axial distances run towards `b`. The length of the axis never rescales the profile. `Course.z` measures distance along the spindle. `Spindle.at(u,v,z)` places hardware such as bolts in the same coordinates.
+
+```blood
+let .Some(s)=bm_survey_drawing.Spindle.between(a,b) else {return false}
+let ends=[bm_survey_drawing.Course {radius:0.04,z:0.0},
+    bm_survey_drawing.Course {radius:0.04,z:a.distance(b)}]
+if !s.shell(mut d,id,ends,16) {return false}
+s.turn(mut d,id,ends,16,4)
+```
+
+The two calls are independent. `shell` adds the wrap and leaves the ends open. `turn` adds the rim strokes and four ribs. Use further radius steps at the same axial distance for flanges or a hollow end cap. See the [machine shop](../../../examples/interiors/src/shop.blood).
