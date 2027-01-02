@@ -69,3 +69,33 @@ blood run interiors.main -- --contacts freiburg.bmr desk-pairs.png
 5. Check corners using the colour images separately. We reserve one view per point and report reprojection error at 640 × 480. Depth does not enter that fit. Transparent, black and reflective objects can produce holes. The monitors use colour outlines. The chair bases, hidden frame and lab mascot are illustrative.
 
 For another RGB-D source supply its own lens, units, filenames, orientation, registration and timing limits. Depth along the viewing ray must be converted to optical-axis depth before calling `pick`. Never assume that a depth and colour stream with the same dimensions share the same optical frame.
+
+## Edit an existing room or supply your own
+
+Start with the closest camera arrangement. This works offline from the repository root with the files in [samples/interiors](../../../docs/web_blueprint_studio/samples/interiors). No original dataset download is needed.
+
+```sh
+blood build --release interiors.main -o ./interiors
+samples=docs/web_blueprint_studio/samples/interiors
+./interiors --unpack "$samples/alameda.bmr" my-room
+./interiors --assemble my-room revised.bmr
+./interiors --open revised.bmr --query 'sheet=section&axis=y&cut=0.61'
+./interiors --contacts revised.bmr review.png
+./interiors --export revised.bmr revised.dxf
+./interiors --export revised.bmr revised.obj
+```
+
+Choose a **new** folder. Edit these files between unpacking and assembling.
+
+- `drawing.json` holds [drawing](../../../libs/maps/bm_survey_drawing) parts, linework, solids, faces, levels and details in local metres, Z up. Keep part IDs stable or update every reference to them. Part 1 is the first part.
+- `survey.json` records attribution, treatment, camera conventions, plate descriptions, landmarks, the scale basis and its two endpoints. Update them when replacing the subject. Only supply a measured reference when you have one. `shell` pairs part IDs with outward unit normals for opening the near walls.
+- `source-01.jpg` belongs to `sources[0]`. Continue in array order, numbering from 01. The loader ignores the source label when finding files. Preserve full rectangular pixels and use the calibrated dimensions. After resizing, adjust focal lengths, principal points and marks by the same pixel scale. Remove EXIF orientation by applying it to the pixels and the calibration before import.
+- Optional registered depth uses `depth-01.z16` as returned by the unpacker. Alternatively provide `depth-01.png` as a 16-bit grayscale PNG and `depth-01.json` as a single positive number giving metres per unit. For Freiburg this file contains `0.0002`. Supply one representation per source. Zero samples indicate holes.
+
+The pose stores the world position of the optical centre and a unit quaternion `qw, qx, qy, qz` for the **world to camera** rotation. Camera coordinates point right, down, forward. Keep the lens model of the source distinct from a corrected view. Each plate's `source` is a zero-based index. Its rectilinear `view` must have the same optical centre. A panorama can supply many plates from one position. `landmarks` use original pixels. Reserve observations with `check` before fitting.
+
+`Room.assemble` checks the references, decodes the JPEGs, then resamples each plate from its camera. This can change the corrected pixels on a round trip through a distributed, reduced-size file. Drawing, camera, original JPEG and depth records are preserved. Work from high-resolution camera originals when making a new edition. Keep each room within 16 MiB, including space for uncompressed depth.
+
+For an assumed scale, measure the exact reference named on the source card. Pass that length in metres as the middle argument to `--measure input.bmr length output.bmr`. This changes all coordinates together. A second, independent distance is a better test than rechecking the one used to set scale.
+
+To publish a collection, use `--index rooms.bmi berlin.bmr alameda.bmr`. Keep each companion beside the index under its survey key plus `.bmr`. Rebuild the index after changing any companion. The portable files retain scale and evidence. The CAD exports carry linework only.
