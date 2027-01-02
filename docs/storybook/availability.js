@@ -2,6 +2,8 @@
 // numbers are the hosts' zero-based mode selectors, also used in their URLs.
 const StudioAvailability = (() => {
   const shared = {
+    bm_corona: ["web_vesper", 6, "moving light and reflections"],
+    bm_antiphon: ["web_vesper", 3, "struck glass and stereo voices"],
     bm_motion_choreo: ["web_motion_workshop", 1, "motion timing"],
     bm_surface_motion: ["web_motion_workshop", 3, "layered controls"],
     bm_dock_windows: ["web_motion_workshop", 0, "dock layout"],

@@ -117,6 +117,7 @@
     { slug: "web_control_bench", title: "Control Bench", pkg: "bm_toast_sheet", desc: "Try a button, switch, slider, toast and line chart beside the versions you use today, with or without sound." },
     { slug: "web_motion_workshop", title: "Motion Desk", pkg: "bm_motion_desk", desc: "Pass a player between moving windows. Draw a loop, tune the timing and export the motion as Blood." },
     { slug: "web_dead_air", title: "Dead Air", pkg: "bm_diorama", desc: "Follow a tape through 808 Lowe Ave. Orbit the cutaway, step into the walk or take over the tour." },
+    { slug: "web_vesper", title: "Vesper", pkg: "bm_inscription", desc: "Draw a sign, cast two shadows and play a score that travels with the printed page." },
     { slug: "web_sacred_geometry", title: "Sacred Geometry", pkg: "bm_sacred", desc: "Unfold six geometric figures and record a gesture that travels between them." },
     { slug: "web_sparse_pde", title: "Still Lines", pkg: "bm_sparse_csr", desc: "Bow a metal plate and watch sand gather where it stands still. Press a finger down to change the pattern, or sweep the tone through the resonances." },
     { slug: "web_film_render", title: "Grading Room", pkg: "bm_grade", desc: "Grade four shots of one night with wheels, curves and a qualifier, print them on film stock and trim the cut. The scopes read the finished picture." },

@@ -54,6 +54,8 @@ Use `--quiet` for a still view, `--smoke` for a native window input and readback
 
 In [Daybreak](../web_daybreak/?level=2275), press **P** to try the selected contour in Phase Pair. Drag the dial to turn the knot, even while the slider travels between panels. **T** switches between the dial and the rosette. Without an imported contour, the dial uses the transfer path.
 
+In [Vesper](./vesper.md), draw a line. Choose **Export** and **Open in Motion Desk** to send the stroke with a period of one bar. Choose **Open in Phase Pair** to use it as a dial, or **Dial source for Phase Pair** to keep it in the starter below.
+
 To keep the dial, replace `examples/desk_motion/src/contour.blood` with **Dial · Blood** from Daybreak. The [same starter](../components/bloodmagic-motion.zip) accepts both files. You can mix the dial from one contour with a different transfer drawn in Motion Desk. See [Daybreak](./daybreak.md) for the two coordinate systems and a standalone control.
 
 ## Carry motion from a figure or a CSV file

@@ -488,8 +488,8 @@ let raster = tile.raster(1u32, 1u32, 256u32)`
     cmdId: 50,
     name: "Blueprint Studio",
     primitive: "bm_blueprint_desk + bm_blueprint_view",
-    wasmSize: "3.18 MiB",
-    wasmBytes: "3,339,234 B",
+    wasmSize: "3.89 MiB",
+    wasmBytes: "4,074,815 B",
     summary: "Blueprints · 3D site · Survey",
     metrics: [["Levels", "6"], ["Placements", "256"]],
     wgslLines: "Cascade 17 · Field station",
@@ -840,8 +840,8 @@ let days = bm_map_time.elapsed(before, after)`
     id: "field_studies",
     name: "Field Studies",
     primitive: "bm_field_studies",
-    wasmSize: "1.21 MiB",
-    wasmBytes: "1,273,747 B",
+    wasmSize: "1.53 MiB",
+    wasmBytes: "1,603,334 B",
     summary: "Riser · Swarm · Drift · Loom · Folio",
     metrics: [["Studies", "04"], ["A3 print", "300 ppi"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1013,8 +1013,8 @@ fn turn(mut scene:bm_threshold.Studio,
     cmdId: 98,
     name: "Daybreak",
     primitive: "bm_path_dial + bm_map_topo",
-    wasmSize: "904 KB",
-    wasmBytes: "925,777 B",
+    wasmSize: "1.21 MiB",
+    wasmBytes: "1,272,557 B",
     summary: "Terrain · Motion and sound",
     metrics: [["Levels", "17"], ["Grid", "2 m"]],
     wgslLines: "USGS · Mount St. Helens",
@@ -1061,7 +1061,7 @@ fn drag(mut dial:bm_path_dial.Dial,
     metrics: [["Layouts", "04"], ["Tour", "28 s"]],
     wgslLines: "Motion paths · Live controls",
     href: "./web_motion_workshop/",
-    tagline: "Drag a live player between moving windows. Draw a path, open a recording or import a curve from Sacred Geometry or Daybreak.",
+    tagline: "Drag a live player between moving windows. Draw a path, open a recording or import a curve from Sacred Geometry, Daybreak or Vesper.",
     guarantees: "Interrupt any transfer · Open CSV · Save Blood, CSV or PNG",
     code: `fn frame(mut desk:bm_motion_desk.Desk,t:f64) -> bool {
     desk.paint(bm_surface.Tick {seconds:t})
@@ -1093,12 +1093,36 @@ fn send(mut desk:bm_motion_desk.Desk) {
 }`
   },
   {
+    id: "vesper",
+    cmdId: 102,
+    name: "Vesper",
+    primitive: "bm_inscription + bm_corona + bm_antiphon",
+    wasmSize: "1.70 MiB",
+    wasmBytes: "1,778,375 B",
+    summary: "Drawing · Stereo score",
+    metrics: [["Folios", "08"], ["Tour", "97 s"]],
+    wgslLines: "Two shadows · Four voices",
+    href: "./web_vesper/",
+    tagline: "Draw a sign, turn it into a sculpture and play the score. Scan a printed page to hear it again.",
+    guarantees: "Runs locally · Reuse the stroke in Phase Pair or Motion Desk",
+    code: `fn reveal(mut c:bm_folio.Canvas,front:bm_inscription.Mark,
+          side:bm_inscription.Mark,yaw:f64) -> bool {
+    let form=bm_inscription.Shadow.new()
+    if !form.cut(front,side) {return false}
+    let centre=bm_folio.pt(320.0,200.0)
+    form.draw(mut c,bm_inscription.Turntable {
+        center:centre,radius:160.0,yaw
+    })
+    true
+}`
+  },
+  {
     id: "sacred_geometry",
     cmdId: 96,
     name: "Sacred Geometry",
     primitive: "bm_sacred + bm_motion_choreo",
-    wasmSize: "982 KB",
-    wasmBytes: "1,005,260 B",
+    wasmSize: "986 KiB",
+    wasmBytes: "1,009,951 B",
     summary: "Geometry · Gesture recording",
     metrics: [["Figures", "06"], ["Tour", "60 s"]],
     wgslLines: "Motion · Stereo score",

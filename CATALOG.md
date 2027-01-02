@@ -1,6 +1,6 @@
 # Package catalog
 
-514 libraries and 33 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+517 libraries and 34 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -288,7 +288,7 @@
 
 ## Interface
 
-117 packages in `libs/ui`: components, editors, charts and complete workspaces.
+119 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -374,6 +374,8 @@
 | [`bm_surface_audio`](libs/ui/bm_surface_audio/) | Experimental | Play a surface's stereo output through a native audio device |
 | [`bm_motion_desk`](libs/ui/bm_motion_desk/) | Experimental | Edit paths and pass a live player between windows |
 | [`bm_motion_window`](libs/ui/bm_motion_window/) | Experimental | Open Motion Desk in a native application window |
+| [`bm_inscription`](libs/ui/bm_inscription/) | Experimental | Trace, engrave and cast pen strokes into two views of one sculpture |
+| [`bm_corona`](libs/ui/bm_corona/) | Experimental | Light atmospheric discs, etched reliefs, irises and moving reflections |
 | [`bm_sacred`](libs/ui/bm_sacred/) | Experimental | Play geometric figures and record gestures that bend time |
 | [`bm_kinetic_type`](libs/ui/bm_kinetic_type/) | Experimental | Animated typography |
 | [`bm_optical_stage`](libs/ui/bm_optical_stage/) | Experimental | 3D stage, orbital camera and picking |
@@ -550,10 +552,11 @@
 
 ## Audio
 
-30 packages in `libs/audio`: capture, processing, metering and synthesis.
+31 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
+| [`bm_antiphon`](libs/audio/bm_antiphon/) | Experimental | Play a spatial chamber of struck glass, drums, wind and voices |
 | [`bm_audio`](libs/audio/bm_audio/) | Experimental | Spectrum envelopes for audio-reactive visuals |
 | [`bm_audio_io`](libs/audio/bm_audio_io/) | Core | WAV, AIFF, FLAC and compressed-audio probing |
 | [`bm_audio_codec_pcm`](libs/audio/bm_audio_codec_pcm/) | Experimental | Broadcast WAV, RF64, ADPCM and lossless coding |
@@ -694,7 +697,7 @@
 
 ## Integration and tools
 
-35 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+36 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -718,6 +721,7 @@
 | [`bm_shoot`](tools/bm_shoot/) | Tool | Draw one frame of a Visual Craft study on the Mac's GPU, without a browser, or check them all |
 | [`bm_spiral_music_cli`](tools/bm_spiral_music_cli/) | Tool | Write one round of the spiral's music as a WAV file |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
+| [`bm_vesper_plates`](tools/bm_vesper_plates/) | Tool | Trace and compare the printed plates for Vesper |
 | [`bm_task`](tools/bm_task/) | Tool | Runs our saved commands, so people, agents and GitHub all run the same ones |
 | [`bm_capture`](tools/bm_capture/) | Tool | Film a Visual Craft study from its page, with every frame checked and counted |
 | [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
