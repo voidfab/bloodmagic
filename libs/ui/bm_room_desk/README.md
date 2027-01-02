@@ -11,3 +11,9 @@ For a streaming host, `deferred` returns a bit mask of requested slots. Supply p
 Use `paint` to update the pixels and present only when it returns true. Pass reduced motion in the tick to step between views. The hidden callback pauses a playing tour. `room` reports the current key. `mode` and `photo` are zero-based. In links, `view`, `part`, `match` and `check` start at one.
 
 See the [guide](../../../docs/guides/interiors.md) for controls, links, and how to distinguish measured positions from assumptions. The [recipe](../../../examples/interiors/recipe/README.md) explains the camera and drawing files.
+
+## From marked points to saved lines
+
+A desk holds a draft per room and one for the most recently opened local record. **K** keeps a selected stereo match, existing check, floor constraint or registered depth return. **L** lifts the pen. **U** undoes. **H** frames the last line or returns to the room. **R** replays the framed line. A route like `?room=alameda&trace=2,3&tour=trace` loads two checks only into an empty draft.
+
+**B** offers a new BMR1 through the standard surface download. Native hosts take it once with `take_trace()` and can call `trace_result` with the write outcome. The original file and draft stay available. Temporary scale changes only affect the display. Opening the saved room verifies the Field parts for replay. These saved edges remain separate from the editable draft.
