@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+namespace viewpoints
+
+@derive(std.Json,Copy)
+struct Mapping {
+    qw:f64=1.0
+    qx:f64=0.0
+    qy:f64=0.0
+    qz:f64=0.0
+    x:f64=0.0
+    y:f64=0.0
+    z:f64=0.0
+    scale:f64=1.0
+}
+
+fn Mapping.get(m:Mapping) -> bm_spatial_pose.Similarity3 {
+    bm_spatial_pose.Similarity3 {translation:bm_spatial_pose.Vec3.new(m.x,m.y,m.z),
+        rotation:bm_spatial_pose.Quat.new(m.qw,m.qx,m.qy,m.qz),scale:m.scale}
+}
+
+fn mapping(t:bm_spatial_pose.Similarity3) -> Mapping {
+    let r=t.rotation
+    let e=t.translation
+    Mapping {qw:r.w,qx:r.x,qy:r.y,qz:r.z,x:e.x,y:e.y,z:e.z,scale:t.scale}
+}
+
+@derive(std.Json)
+struct Alignment {
+    initial:Option<Mapping>=.None
+    minimum:f64=0.18
+    gap:f64=0.04
+    scales:Vec<f64>
+    free_scale:bool=false
+    audit_offset:u64=1
+    stride:u64=61
+    iterations:u64=24
+}
+
+fn mesh(file:str) -> Option<bm_mesh_io.PlySurface> needs {std.sys.Fs} {
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded(file,536870912) else {return .None}
+    try bm_mesh_io.read_ply_binary(raw.view_of())
+}
+
+fn normals(file:str) -> Option<Vec<bm_spatial_pose.SurfacePoint>> needs {std.sys.Fs} {
+    let model=mesh(file)?
+    try bm_multiview.targets(model.mesh)
+}
+
+fn dense(surface:str,texture:str,alignment:str,stride:u64,flip:bool=false) -> Option<bm_multiview.Cloud> needs {std.sys.Fs} {
+    let text=read(alignment,65536)?
+    let .Ok(s)=try std.json.decode<Mapping>(text) else {return .None}
+    let inv=s.get().inverse()?
+    let pic=read_image(texture,2)?
+    let shape=mesh(surface)?
+    let t=bm_multiview.Texture {w:pic.w.to_u64(),h:pic.h.to_u64(),bottom_up:flip}
+    try bm_multiview.Cloud.textured(shape,t,pic.pixels,inv,stride)
+}
+
+fn align(args:[str]) -> u8 needs {std.sys.Stdio,std.sys.Fs} {
+    if args.len!=5 {return error("viewpoints --align points3D.txt surface.ply alignment.json mapping.json")}
+    let .Some(text)=read(args[3],65536) else {return error("Read the alignment recipe")}
+    let .Ok(recipe)=try std.json.decode<Alignment>(text) else {return error("Check the alignment recipe")}
+    let stride=recipe.stride
+    if stride<2 || recipe.scales.len()>12 || recipe.scales.is_empty() {return error("Use a stride of 2 or more and 1 to 12 scales")}
+    if recipe.audit_offset==0 || recipe.audit_offset>=stride {return error("Choose a separate check offset within one stride")}
+    let .Some(c)=cloud(args[1]) else {return error("Cannot open COLMAP points")}
+    let .Some(t)=normals(args[2]) else {return error("Need a little-endian PLY with oriented surface normals")}
+    let train:Vec<bm_spatial_pose.Vec3>=[]
+    let holdout:Vec<bm_spatial_pose.Vec3>=[]
+    for i in 0u64..c.points.len() {
+        if i%stride==0 {train.push(c.points[i].p)}
+        if i%stride==recipe.audit_offset {holdout.push(c.points[i].p)}
+    }
+    let s=if recipe.initial is .Some(seed) {seed.get()} else {
+        let .Ok(a)=try bm_spatial_pose.upright_start(t,train,recipe.scales[0]) else {return error("Cannot find initial alignment. Supply a seed.")}
+        std.sys.Stdio.eprintln("Automatic start on ${a.tested} points. Support ${a.score}, alternate ${a.runner_up}.")
+        if a.alternate is .Some(_) && a.score-a.runner_up<recipe.gap && recipe.scales.len()>1 {
+            let .Ok(fine)=try bm_spatial_pose.SurfaceGrid.new(t,recipe.scales[1]) else {return error("Check second grid")}
+            let .Ok(q)=try fine.recheck(a,train) else {return error("Cannot compare orientations")}
+            a=q
+            std.sys.Stdio.eprintln("Finer comparison on ${a.tested} training points. Support ${a.score}, alternate ${a.runner_up}.")
+        }
+        std.sys.Stdio.eprintln(std.json.encode(mapping(a.transform)))
+        if !(recipe.minimum>=0.0 && recipe.gap>=0.0 && a.score>=recipe.minimum && a.score-a.runner_up>=recipe.gap) {
+            return error("Weak or ambiguous fit. Check the coordinate frame and supply a seed.")
+        }
+        a.transform
+    }
+    for edge in recipe.scales {
+        let .Ok(g)=try bm_spatial_pose.SurfaceGrid.new(t,edge) else {return error("Grid too large or invalid")}
+        let .Ok(f)=try g.fit(train,s,recipe.free_scale,recipe.iterations) else {return error("No supported fit at ${edge}")}
+        s=f.transform
+        let .Ok(q)=try g.measure(holdout,s) else {return error("No check points on the model")}
+        std.sys.Stdio.eprintln("Cell ${edge} / ${g.len()} voxels / ${f.iterations} iterations / ${f.accepted} used of ${f.count} / ${f.plane_rms} plane RMS")
+        std.sys.Stdio.eprintln("Check ${q.accepted} of ${q.count} / ${q.plane_rms} plane RMS / ${q.mean_distance} mean to sample")
+        std.sys.Stdio.eprintln(std.json.encode(mapping(s)))
+    }
+    if (try std.sys.Fs.write_atomic(args[4],std.bytes.of_str(std.json.encode(mapping(s))))) is .Err(_) {return error("Cannot write mapping")}
+    0
+}
+fn read_image(file:str,eighths:u32) -> Option<image.Image> needs {std.sys.Fs} {
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded(file,67108864) else {return .None}
+    try image.jpeg_decode(raw.view_of(),image.Caps {max_pixels:67108864},eighths)
+}
+
+fn surface(ply:str,alignment:str) -> Option<bm_multiview.Surface> needs {std.sys.Fs} {
+    let model=mesh(ply)?
+    let text=read(alignment,65536)?
+    let .Ok(s)=try std.json.decode<Mapping>(text) else {return .None}
+    let inv=s.get().inverse()?
+    try bm_multiview.Surface.from_ply(model,inv)
+}
