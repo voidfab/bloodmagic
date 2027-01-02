@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+namespace bm_multiview
+
+// COLMAP binary models, little endian. Layout documented at
+// https://colmap.github.io/format.html and in COLMAP's read_write_model.py.
+// Keep only observation offsets so a large rig can be read one view at a time.
+@derive(Copy)
+struct Block {base:u64,count:u64}
+
+pub struct Tracks {
+    pub rig:Rig
+    priv blocks:Vec<Block>=[]
+    priv size:u64
+}
+
+@derive(Copy)
+pub struct Observation {
+    pub at:bm_spatial_pose.Pixel
+    pub point:u64
+    pub index:u64
+}
+
+fn real64(data:[u8],i:u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data,i))
+}
+
+fn sensors(data:[u8]) -> Map<u64,Lens> fails {Issue} {
+    if data.len<8 {fail .Malformed}
+    let count=std.bytes.load_u64_le(data,0)
+    if count==0 || count>65536 {fail .Limit}
+    let table:Map<u64,Lens>=Map.new()
+    let i=8u64
+    for _ in 0u64..count {
+        if data.len-i<24 {fail .Malformed}
+        let id=std.bytes.load_u32_le(data,i).to_u64()
+        if table.get_cloned(id) is .Some(_) {fail .Id}
+        let kind=std.bytes.load_u32_le(data,i+4)
+        let w=std.bytes.load_u64_le(data,i+8)
+        let h=std.bytes.load_u64_le(data,i+16)
+        i+=24
+        let n=match kind {0=>3u64,1 | 2 | 8=>4u64,3 | 9=>5u64,4 | 5=>8u64,_=>{fail .Unsupported}}
+        if data.len-i<n*8 {fail .Malformed}
+        let two=kind==1 || kind==4 || kind==5
+        let fx=real64(data,i)
+        let fy=if two {real64(data,i+8)} else {fx}
+        let c=i+if two {16u64} else {8u64}
+        let .Ok(k)=bm_spatial_pose.PinholeIntrinsics.new(fx,fy,real64(data,c),real64(data,c+8),w,h) else {fail .Intrinsics}
+        let l=Lens {k,fisheye:kind==5 || kind==8 || kind==9}
+        if kind>1 {l.k1=real64(data,c+16)}
+        if n>=5 {l.k2=real64(data,c+24)}
+        if kind==4 {l.p1=real64(data,c+32);l.p2=real64(data,c+40)}
+        if kind==5 {l.k3=real64(data,c+32);l.k4=real64(data,c+40)}
+        if !l.valid() {fail .Intrinsics}
+        i+=n*8
+        table.insert(id,l)
+    }
+    if i!=data.len {fail .Malformed}
+    move table
+}
+
+/// Decode cameras.bin and images.bin. File names are labels. A block
+/// points into the original images.bin, which remains owned by the caller.
+pub fn Tracks.read(cameras:[u8],images:[u8]) -> Tracks fails {Issue} {
+    let lenses=sensors(cameras)?
+    if images.len<8 {fail .Malformed}
+    if images.len>1073741824 {fail .Limit}
+    let count=std.bytes.load_u64_le(images,0)
+    if count==0 || count>65536 {fail .Limit}
+    let a=Tracks {rig:Rig {},size:images.len}
+    let i=8u64
+    for _ in 0u64..count {
+        if images.len-i<74 {fail .Malformed}
+        let id=std.bytes.load_u32_le(images,i).to_u64()
+        let camera=std.bytes.load_u32_le(images,i+60).to_u64()
+        if a.rig.find(id) is .Some(_) {fail .Id}
+        let .Some(lens)=lenses.get_cloned(camera) else {fail .MissingCamera}
+        let q=bm_spatial_pose.Quat.new(real64(images,i+4),real64(images,i+12),real64(images,i+20),real64(images,i+28))
+        let t=vec(real64(images,i+36),real64(images,i+44),real64(images,i+52))
+        if !(abs(q.norm()-1.0)<0.001 && t.is_finite()) {fail .Rotation}
+        let .Ok(unit)=q.normalize() else {fail .Rotation}
+        let .Ok(mat)=unit.to_mat3() else {fail .Rotation}
+        let .Ok(p)=bm_spatial_pose.SE3Pose.from_world_to_camera(mat,t) else {fail .Rotation}
+        let .Some(frame)=Frame.from_pose(p,lens) else {fail .Rotation}
+        i+=64
+        let start=i
+        while i<images.len && images[i]!=0 {
+            if i-start>=4096 || images[i]<32 || images[i]==127 {fail .Malformed}
+            i+=1
+        }
+        if start==i || images.len-i<9 {fail .Malformed}
+        let .Ok(name)=try std.bytes.to_str(images[start..i]) else {fail .Malformed}
+        i+=1
+        let n=std.bytes.load_u64_le(images,i)
+        i+=8
+        if n>4000000 {fail .Limit}
+        if n>(images.len-i)/24 {fail .Malformed}
+        a.rig.index.insert(id,a.rig.views.len())
+        a.rig.views.push(View {id,camera,frame,name:name.clone()})
+        a.blocks.push(Block {base:i,count:n})
+        i+=n*24
+    }
+    if i!=images.len {fail .Malformed}
+    move a
+}
+
+/// Linked observations of a zero-based view. Unmatched feature records
+/// use -1 on disk and are skipped. Index preserves the original feature ID.
+pub fn Tracks.observations(a:Tracks,images:[u8],view:u64) -> Vec<Observation> fails {Issue} {
+    if a.size!=images.len || view>=a.blocks.len() {fail .Query}
+    let b=a.blocks[view]
+    let out:Vec<Observation>=[]
+    for j in 0u64..b.count {
+        let i=b.base+j*24
+        let point=std.bytes.load_u64_le(images,i+16)
+        if point==0xffffffffffffffffu64 {continue}
+        let p=pixel(real64(images,i),real64(images,i+8))
+        if !p.is_finite() {fail .Point}
+        out.push(Observation {at:p,point,index:j})
+    }
+    move out
+}
+
+/// Read points3D.bin and validate the extent of every observation list.
+/// Reconstruction coordinates and scale come from the supplied model.
+pub fn Cloud.binary(data:[u8],limit:u64=4000000) -> Cloud fails {Issue} {
+    if data.len<8 {fail .Malformed}
+    let count=std.bytes.load_u64_le(data,0)
+    if limit>8000000 || count>limit || data.len>1073741824 {fail .Limit}
+    if count==0 {fail .Insufficient}
+    let c=Cloud {}
+    let ids:Set<u64>=Set.new()
+    let i=8u64
+    for _ in 0u64..count {
+        if data.len-i<51 {fail .Malformed}
+        let id=std.bytes.load_u64_le(data,i)
+        if id==0xffffffffffffffffu64 || !ids.insert(id) {fail .Id}
+        let p=vec(real64(data,i+8),real64(data,i+16),real64(data,i+24))
+        let rgb=(data[i+32].to_u32()<<16u32)|(data[i+33].to_u32()<<8u32)|data[i+34].to_u32()
+        let error=real64(data,i+35)
+        if !p.is_finite() || !finite(error) || error<0.0 {fail .Point}
+        let size=std.bytes.load_u64_le(data,i+43)
+        i+=51
+        if size>(data.len-i)/8 {fail .Malformed}
+        if size>0 {c.tracks+=1}
+        i+=size*8
+        c.points.push(Sample {id,p,rgb})
+    }
+    if i!=data.len {fail .Malformed}
+    move c
+}

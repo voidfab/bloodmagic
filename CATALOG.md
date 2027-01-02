@@ -1,6 +1,6 @@
 # Package catalog
 
-510 libraries and 32 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+513 libraries and 33 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -288,7 +288,7 @@
 
 ## Interface
 
-115 packages in `libs/ui`: components, editors, charts and complete workspaces.
+117 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -365,6 +365,7 @@
 | [`bm_timeline`](libs/ui/bm_timeline/) | App | Keyframes, easing curves and clips |
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Core | Animate moving destinations, shared controls, waves and local clocks |
+| [`bm_opening`](libs/ui/bm_opening/) | Core | Small line drawings that a page shows before its module runs |
 | [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Core | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
 | [`bm_scale_motion`](libs/ui/bm_scale_motion/) | App | Continuous navigation from terrain to individual objects |
@@ -397,6 +398,7 @@
 | [`bm_trace_desk`](libs/ui/bm_trace_desk/) | Experimental | Calibrate scans, review assisted tracing and lift accepted marks into a building |
 | [`bm_photo_desk`](libs/ui/bm_photo_desk/) | Experimental | Compare measured elevations with photographs, inspect control errors and revisit a feature |
 | [`bm_viewpoint_desk`](libs/ui/bm_viewpoint_desk/) | Experimental | Link wireframes, floor plans, elevations and sections to calibrated photographs |
+| [`bm_room_desk`](libs/ui/bm_room_desk/) | Experimental | Orbit cutaway interiors and inspect camera registration, section planes and measured depth |
 | [`bm_blueprint_desk`](libs/ui/bm_blueprint_desk/) | Experimental | Edit measured floor plans, orbit an assembly and walk between saved views |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
@@ -608,7 +610,7 @@
 
 ## Maps
 
-39 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+40 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -633,6 +635,7 @@
 | [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read PDF, DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
+| [`bm_room_survey`](libs/maps/bm_room_survey/) | Experimental | Align interior surveys and calibrate drawings against independent camera observations |
 | [`bm_survey_drawing`](libs/maps/bm_survey_drawing/) | Experimental | Build metric line drawings with labelled parts, source evidence, dimensions and section cuts |
 | [`bm_survey_photos`](libs/maps/bm_survey_photos/) | Experimental | Register photographs to a drawing, check cameras and track coverage by feature |
 | [`bm_multiview`](libs/maps/bm_multiview/) | Experimental | Import calibrated photographs, project a model and select complementary views |
@@ -690,7 +693,7 @@
 
 ## Integration and tools
 
-34 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+35 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -727,6 +730,7 @@
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |
 | [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
 | [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
+| [`bm_opening_data`](tools/bm_opening_data/) | Tool | Draw the main lines of a first picture for the time before its module runs |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
 | [`bm_mesh_light`](tools/bm_mesh_light/) | Tool | Thin a finished mesh to what its picture needs and pack it for a page |
 | [`bm_cloth_shapes`](tools/bm_cloth_shapes/) | Tool | Turn a simulated round of cloth into a few shapes to mix and pack them for a page |
